@@ -1,10 +1,12 @@
-# BBC Radio 6 Music → YouTube Music Playlist Sync
+# BBC Radio Playlists → YouTube Music (CLI & MCP Server)
 
-A small Python CLI tool (and reusable library) that fetches the current [BBC Radio 6 Music weekly playlist](https://www.bbc.co.uk/6music/playlist) (A, B, and C List singles), matches each track on YouTube Music via `ytmusicapi`, and creates or idempotently updates a private playlist named `6 Music Playlist - {date range}` (for example, `6 Music Playlist - 7-13 Dec 2026`).
+A Python CLI tool, reusable library, and MCP server that syncs **BBC Radio playlists** — including **BBC Radio 6 Music**, **BBC Radio 2**, **Radio 1**, **1Xtra**, and other BBC programmes playlist pages — to your YouTube Music library via `ytmusicapi` and the YouTube Data API v3.
+
+It defaults to the [BBC Radio 6 Music weekly playlist](https://www.bbc.co.uk/6music/playlist) (creating `6 Music Playlist - {date range}`), accepts any BBC playlist URL with an optional custom `playlist_name`, and includes generic `match_track_on_ytmusic` + `create_playlist` MCP tools — so it will also likely work with **other non-BBC playlists you point it at**, depending on how your AI agent of choice reads or extracts track lists from them.
 
 ## Features
 
-- Extracts **A LIST**, **B LIST**, and **C LIST** tracks in order, capturing both **new** (bold) and **moved** (`↑`) flags and ignoring non-single sections such as *Albums of the Year - Presenter Picks*.
+- **All BBC Radio playlists (and beyond):** Uses a dedicated A/B/C tier parser for structured BBC playlist pages (capturing **new** bold additions and **moved** `↑` entries while ignoring non-single sections like *Albums of the Year* and *Album of the Week*), and automatically falls back to a generic `"Artist - Track title"` parser for tier-less BBC playlist articles. Combined with the `match_track_on_ytmusic` and `create_playlist` MCP tools, your agent can also read tracks from other web playlists and sync them to YouTube Music.
 - Searches YouTube Music with `filter="songs"` first and falls back to an unfiltered search only when no confident song match is found.
 - Tolerates `feat.` credits, apostrophe/punctuation differences, diacritics, and minor spelling variants while strictly rejecting wrong-artist matches.
 - Reports any tracks that cannot be confidently matched in an explicit unmatched list at the end of every run.
