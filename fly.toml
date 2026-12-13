@@ -1,0 +1,32 @@
+# Example Fly.io configuration for the BBC Playlist → YouTube Music MCP server.
+# Replace `app` with your own globally unique Fly app name before deploying.
+# Optional custom domain: attach with `fly certs add ytmusic-mcp.example.com`.
+app = "your-6music-ytmusic-mcp"
+primary_region = "lhr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  MCP_TRANSPORT = "streamable-http"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

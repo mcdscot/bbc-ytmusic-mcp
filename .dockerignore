@@ -1,0 +1,17 @@
+# NEVER copy local secrets or OAuth tokens into the image
+oauth.json
+.env
+.env.*
+!.env.example
+
+# Local environments, git metadata, tests, and caches
+.venv/
+venv/
+.git/
+.gitignore
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+README.md
+.DS_Store

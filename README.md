@@ -1,0 +1,221 @@
+# BBC Radio 6 Music → YouTube Music Playlist Sync
+
+A small Python CLI tool (and reusable library) that fetches the current [BBC Radio 6 Music weekly playlist](https://www.bbc.co.uk/6music/playlist) (A, B, and C List singles), matches each track on YouTube Music via `ytmusicapi`, and creates or idempotently updates a private playlist named `6 Music Playlist - {date range}` (for example, `6 Music Playlist - 7-13 Dec 2026`).
+
+## Features
+
+- Extracts **A LIST**, **B LIST**, and **C LIST** tracks in order, capturing both **new** (bold) and **moved** (`↑`) flags and ignoring non-single sections such as *Albums of the Year - Presenter Picks*.
+- Searches YouTube Music with `filter="songs"` first and falls back to an unfiltered search only when no confident song match is found.
+- Tolerates `feat.` credits, apostrophe/punctuation differences, diacritics, and minor spelling variants while strictly rejecting wrong-artist matches.
+- Reports any tracks that cannot be confidently matched in an explicit unmatched list at the end of every run.
+- Idempotent updates: re-running in the same week updates the existing playlist in place (adding missing tracks and removing tracks no longer listed) instead of creating duplicates.
+- Clean separation between the `sixmusic/` library and the thin `main.py` CLI so it can later be wrapped by an MCP server or scheduled job without rewriting core logic.
+
+## Requirements
+
+- Python **3.11+**
+- A Google Cloud project with the **YouTube Data API v3** enabled and a **TVs and Limited Input devices** OAuth 2.0 client.
+
+## Installation
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Google Cloud Setup (One-Time)
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
+2. Go to **APIs & Services → Library**, search for **YouTube Data API v3**, and click **Enable**.
+3. Go to **APIs & Services → OAuth consent screen**:
+   - Choose **External** (or **Internal** if using Google Workspace) and fill in the required app name and email fields.
+   - While in **Testing** publishing status, add your own Google account email under **Test users** (otherwise Google will block the OAuth sign-in).
+4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   - Set **Application type** to **TVs and Limited Input devices**.
+   - Name the client (e.g. `6music-ytmusic-sync`) and click **Create**.
+5. Copy the generated **Client ID** and **Client Secret**.
+
+## Configuration & One-Time OAuth Sign-In
+
+Export your Google Cloud OAuth client credentials as environment variables (see `.env.example`):
+
+```bash
+export YTMUSIC_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+export YTMUSIC_CLIENT_SECRET="your-client-secret"
+```
+
+*(Alternatively, copy `.env.example` to `.env`, fill in your values locally, and run `set -a; source .env; set +a` before running the commands below. Both `.env` and `oauth.json` are gitignored.)*
+
+Run the one-time device-flow OAuth setup from the project root to generate `oauth.json`:
+
+```bash
+ytmusicapi oauth \
+  --client-id "$YTMUSIC_CLIENT_ID" \
+  --client-secret "$YTMUSIC_CLIENT_SECRET"
+```
+
+Follow the printed URL and device code to sign in with the Google account linked to your YouTube Music library. `ytmusicapi` will save `oauth.json` in the project root and automatically refresh access tokens on future runs.
+
+> **Security Warning:** `oauth.json` contains a long-lived OAuth refresh token scoped to your YouTube account. Treat it like a password: **never commit it to git, share it, paste it into logs/issues, or upload it anywhere.** Keep `oauth.json` and `.env` strictly local (both are listed in `.gitignore`).
+
+## Usage
+
+Run the sync:
+
+```bash
+python main.py
+```
+
+Preview BBC parsing and YouTube Music matching without creating or editing any playlist:
+
+```bash
+python main.py --dry-run
+```
+
+Example output:
+
+```text
+Playlist: 6 Music Playlist - 7-13 Dec 2026
+Status:   Created private playlist (id: PLxxxxxxxxxxxxxxxx)
+BBC tracks found: 29 (A List: 12, B List: 14, C List: 3; new: 8, moved: 4)
+Matched on YouTube Music: 28/29
+Tracks added: 28
+Unmatched tracks (1):
+  - [B List] Example Artist - Unreleased Demo
+```
+
+### How Authentication Works (and Why It Avoids `HTTP 400 invalid argument`)
+
+YouTube's unofficial `music.youtube.com/youtubei/v1/` endpoints frequently reject `ytmusicapi` OAuth Bearer tokens server-side with `HTTP 400: Bad Request (invalid argument)` (tracked in [`sigma67/ytmusicapi` Discussion #682](https://github.com/sigma67/ytmusicapi/discussions/682)).
+
+To keep OAuth working reliably without browser cookies:
+- **Track matching** uses an unauthenticated `YTMusic()` search client (`filter="songs"` first, with unfiltered fallback), which is unaffected by the `youtubei` OAuth block.
+- **Playlist creation and updates** use the official **YouTube Data API v3** (`https://www.googleapis.com/youtube/v3/playlists` and `playlistItems`) authenticated with your existing `oauth.json` token (auto-refreshed via `ytmusicapi`'s `RefreshingToken` and `OAuthCredentials`). Because YouTube Music shares the same YouTube playlist backend, private playlists created here appear natively in your YouTube Music library.
+
+If an OAuth token expires, is revoked, or YouTube Data API v3 is not enabled on your Google Cloud project, `main.py` exits cleanly with a clear error message rather than a stack trace.
+
+## MCP Server Usage
+
+`mcp_server.py` wraps the same `sixmusic` library as a standard **stdio MCP server** using the official Python MCP SDK (`mcp`).
+
+### Exposed Tools
+
+- `get_bbc_6music_playlist(bbc_url=...)` — Fetch and parse the BBC Radio 6 Music A/B/C playlist or any other BBC programmes-article playlist page (read-only, no OAuth required).
+- `match_track_on_ytmusic(artist, title)` — Search YouTube Music for a single `artist` + `title` (read-only, no OAuth required).
+- `preview_sixmusic_sync(bbc_url=..., playlist_name=None)` — Dry-run the full BBC fetch + YouTube Music matching without touching any playlist, reporting the resolved playlist name and matched/unmatched tracks (read-only, no OAuth required).
+- `sync_sixmusic_to_ytmusic(bbc_url=..., dry_run=False, playlist_name=None)` — Create or idempotently update a private playlist on YouTube Music (defaults to `"6 Music Playlist - {date range}"`, or uses `playlist_name` verbatim when supplied).
+- `create_playlist(name, video_ids, description="", privacy="PRIVATE")` — Create or idempotently update any named YouTube Music playlist (`PRIVATE`, `PUBLIC`, or `UNLISTED`) to contain the exact `video_ids` in order.
+- `get_playlist(playlist_id=None, playlist_name=None)` — Read back the tracks currently in a YouTube Music playlist by ID or name (read-only).
+
+### Running / Registering the MCP Server
+
+Point your MCP client (Antigravity, Claude Desktop, Cursor, etc.) at the virtualenv Python and `mcp_server.py`, passing your OAuth credentials via `env` (never commit real secrets to shared config files):
+
+```json
+{
+  "mcpServers": {
+    "sixmusic-ytmusic": {
+      "command": "/ABSOLUTE/PATH/TO/.venv/bin/python",
+      "args": ["/ABSOLUTE/PATH/TO/mcp_server.py"],
+      "env": {
+        "YTMUSIC_CLIENT_ID": "your-client-id.apps.googleusercontent.com",
+        "YTMUSIC_CLIENT_SECRET": "your-client-secret",
+        "YTMUSIC_OAUTH_PATH": "/ABSOLUTE/PATH/TO/oauth.json"
+      }
+    }
+  }
+}
+```
+
+*(If `YTMUSIC_OAUTH_PATH` is omitted, `mcp_server.py` automatically falls back to `oauth.json` in the project directory even when launched from another working directory.)*
+
+### Deploying Remotely to Fly.io
+
+The repository includes a production-ready `Dockerfile`, `.dockerignore`, and `fly.toml` configured for stateless **Streamable HTTP** (`/mcp`), constant-time Bearer token authentication (`MCP_API_KEY`), `/healthz`, and scale-to-zero (`min_machines_running = 0`, London `lhr` region).
+
+1. **Install and sign in to `flyctl`** (if you haven't already):
+   ```bash
+   brew install flyctl
+   fly auth login
+   ```
+
+2. **Create the Fly app** (pick a globally unique name and update `app = "..."` in `fly.toml` to match):
+   ```bash
+   fly apps create your-6music-ytmusic-mcp
+   ```
+
+3. **Set Fly Secrets** (never bake `oauth.json` or `.env` into Docker images—`.dockerignore` blocks them automatically):
+   ```bash
+   MCP_API_KEY="$(openssl rand -hex 32)"
+   echo "Save this MCP_API_KEY for your MCP client: $MCP_API_KEY"
+
+   fly secrets set \
+     YTMUSIC_CLIENT_ID="$YTMUSIC_CLIENT_ID" \
+     YTMUSIC_CLIENT_SECRET="$YTMUSIC_CLIENT_SECRET" \
+     YTMUSIC_OAUTH_JSON="$(cat oauth.json)" \
+     MCP_API_KEY="$MCP_API_KEY"
+   ```
+   *(Because `YTMUSIC_OAUTH_JSON` holds your refresh token in Fly Secrets and refreshes access tokens automatically in memory, no persistent Fly Volume is needed.)*
+
+4. **Deploy:**
+   ```bash
+   fly deploy
+   ```
+
+5. **(Optional) Attach a custom domain** (e.g. `ytmusic-mcp.example.com`):
+   ```bash
+   fly certs add ytmusic-mcp.example.com
+   ```
+   Then add the DNS record in your domain's DNS zone:
+   - **Type:** `CNAME`
+   - **Name:** `ytmusic-mcp`
+   - **Target:** `your-6music-ytmusic-mcp.fly.dev`
+   - **Proxy status (if using Cloudflare DNS):** **DNS only (grey cloud)** so Fly.io can issue/renew TLS certificates and Streamable HTTP isn't buffered.
+
+   Check certificate issuance with:
+   ```bash
+   fly certs show ytmusic-mcp.example.com
+   ```
+
+6. **Verify the health check:**
+   ```bash
+   curl https://your-6music-ytmusic-mcp.fly.dev/healthz
+   ```
+
+7. **Connect your remote MCP client** using your Fly URL (or custom domain):
+   - **URL:** `https://your-6music-ytmusic-mcp.fly.dev/mcp` (or `https://ytmusic-mcp.example.com/mcp`)
+   - **Header:** `Authorization: Bearer <your-MCP_API_KEY>`
+
+   ```json
+   {
+     "mcpServers": {
+       "sixmusic-ytmusic": {
+         "url": "https://ytmusic-mcp.example.com/mcp",
+         "headers": {
+           "Authorization": "Bearer YOUR_MCP_API_KEY"
+         }
+       }
+     }
+   }
+   ```
+
+## Project Structure
+
+- `main.py` — Thin CLI wrapper around `sixmusic.sync_sixmusic_playlist`.
+- `mcp_server.py` — Dual-mode MCP server (`stdio` locally, stateless `streamable-http` with Bearer auth on Fly.io).
+- `Dockerfile`, `.dockerignore`, `fly.toml` — Fly.io container deployment config (scale-to-zero, non-root user, secrets excluded from build context).
+- `sixmusic/bbc.py` — Fetches and parses the BBC Radio 6 Music HTML page.
+- `sixmusic/matcher.py` — Track normalization, song-first search, unfiltered fallback, and artist/title verification.
+- `sixmusic/ytmusic_client.py` — Unauthenticated search client, OAuth token loader, YouTube Data API v3 playlist client, and idempotent sync.
+- `sixmusic/sync.py` — Reusable orchestration entrypoint (`sync_sixmusic_playlist`) and summary formatter.
+- `sixmusic/models.py` — Typed dataclasses and exceptions.
+- `tests/` — Offline unit tests with a saved BBC HTML fixture and mocked API responses.
+
+## Running Tests
+
+All tests run completely offline (no live network calls):
+
+```bash
+python -m unittest discover -s tests -v
+```

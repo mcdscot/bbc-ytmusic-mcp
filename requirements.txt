@@ -1,0 +1,4 @@
+ytmusicapi==1.12.4
+requests==2.34.2
+beautifulsoup4==4.15.0
+mcp==2.3.0
