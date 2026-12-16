@@ -103,12 +103,31 @@ If an OAuth token expires, is revoked, or YouTube Data API v3 is not enabled on 
 
 ### Exposed Tools
 
+**BBC Sync & Playlists**
 - `get_bbc_6music_playlist(bbc_url=...)` — Fetch and parse the BBC Radio 6 Music A/B/C playlist or any other BBC programmes-article playlist page (read-only, no OAuth required).
 - `match_track_on_ytmusic(artist, title)` — Search YouTube Music for a single `artist` + `title` (read-only, no OAuth required).
 - `preview_sixmusic_sync(bbc_url=..., playlist_name=None)` — Dry-run the full BBC fetch + YouTube Music matching without touching any playlist, reporting the resolved playlist name and matched/unmatched tracks (read-only, no OAuth required).
 - `sync_sixmusic_to_ytmusic(bbc_url=..., dry_run=False, playlist_name=None)` — Create or idempotently update a private playlist on YouTube Music (defaults to `"6 Music Playlist - {date range}"`, or uses `playlist_name` verbatim when supplied).
 - `create_playlist(name, video_ids, description="", privacy="PRIVATE")` — Create or idempotently update any named YouTube Music playlist (`PRIVATE`, `PUBLIC`, or `UNLISTED`) to contain the exact `video_ids` in order.
 - `get_playlist(playlist_id=None, playlist_name=None)` — Read back the tracks currently in a YouTube Music playlist by ID or name (read-only).
+- `edit_playlist(playlist_id=None, playlist_name=None, title=None, description=None, privacy=None)` — Rename or update metadata/privacy on an existing playlist (preserving unspecified fields).
+- `add_to_playlist(playlist_id=None, playlist_name=None, video_ids=None, tracks=None, allow_duplicates=False)` — Append tracks (by video ID or `{artist, title}`) without replacing existing items, skipping duplicates by default and reporting any unmatched tracks.
+- `remove_from_playlist(playlist_id=None, playlist_name=None, video_ids=None, tracks=None)` — Remove specific tracks from an existing playlist.
+
+**Library, Artists, Ratings & Catalog**
+- `save_artists(artists, dry_run=False)` — Subscribe to one or more artists with strict name matching (case/diacritic/apostrophe-insensitive, leading `"The"` tolerance), upfront dedupe against existing subscriptions, per-artist outcomes (`subscribed`, `already_subscribed`, `would_subscribe`, `unmatched`, `ambiguous`, `error`), and rate-limit spacing.
+- `get_library_subscriptions(limit=50, order=None)` — List artists/channels currently subscribed in your library (read-only).
+- `search_ytmusic(query, filter=None, limit=10)` — Search YouTube Music across `songs`, `videos`, `albums`, `artists`, or `playlists` (read-only, no OAuth required).
+- `rate_song(rating="LIKE", artist=None, title=None, video_id=None)` — Like, dislike, or clear rating (`INDIFFERENT`) on a track (adds/removes from Liked Songs).
+- `save_song_to_library(artist, title, remove=False)` — Add or remove an individual song in your YouTube Music library via library feedback tokens.
+- `save_album(artist, album, remove=False)` — Save or remove an album in your YouTube Music library.
+- `get_library(kind, limit=50, order=None)` — Read library collections (`playlists`, `subscriptions`, `liked_songs`, `artists`, `albums`, `songs`) (read-only).
+- `get_artist(artist_name=None, channel_id=None)` — Get an artist's top songs, albums, singles, and related artists (read-only, no OAuth required).
+- `get_album(artist=None, album=None, browse_id=None)` — Get an album's metadata, `audio_playlist_id`, and full tracklist (read-only, no OAuth required).
+
+**Destructive Cleanup (confirmation-gated)**
+- `delete_playlist(playlist_id=None, playlist_name=None, confirm=False)` — Permanently delete an owned playlist (`confirm=False` previews safely without deleting).
+- `unsubscribe_artists(artists=None, channel_ids=None, confirm=False)` — Unsubscribe from artists/channels (`confirm=False` previews safely without unsubscribing).
 
 ### Running / Registering the MCP Server
 

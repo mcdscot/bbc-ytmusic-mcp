@@ -403,7 +403,7 @@ class YouTubeDataPlaylistClient:
                 page_size = min(50, remaining)
 
             params: dict[str, Any] = {
-                "part": "snippet",
+                "part": "snippet,status,contentDetails",
                 "mine": "true",
                 "maxResults": page_size,
             }
@@ -421,15 +421,26 @@ class YouTubeDataPlaylistClient:
                     continue
                 playlist_id = item.get("id")
                 snippet = item.get("snippet") or {}
+                status_info = item.get("status") if isinstance(item.get("status"), dict) else {}
+                content_info = (
+                    item.get("contentDetails")
+                    if isinstance(item.get("contentDetails"), dict)
+                    else {}
+                )
                 title = snippet.get("title") if isinstance(snippet, dict) else None
                 if isinstance(playlist_id, str) and isinstance(title, str):
-                    playlists.append(
-                        {
-                            "playlistId": playlist_id,
-                            "title": title,
-                            "owned": True,
-                        }
-                    )
+                    entry: dict[str, Any] = {
+                        "playlistId": playlist_id,
+                        "title": title,
+                        "owned": True,
+                    }
+                    if isinstance(snippet, dict) and isinstance(snippet.get("description"), str):
+                        entry["description"] = snippet["description"]
+                    if isinstance(status_info.get("privacyStatus"), str):
+                        entry["privacy"] = status_info["privacyStatus"].upper()
+                    if isinstance(content_info.get("itemCount"), int):
+                        entry["count"] = content_info["itemCount"]
+                    playlists.append(entry)
 
             page_token = data.get("nextPageToken")
             if not page_token:
@@ -637,6 +648,288 @@ class YouTubeDataPlaylistClient:
             )
         return "STATUS_SUCCEEDED"
 
+    def edit_playlist(
+        self,
+        playlistId: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        privacy_status: str | None = None,
+    ) -> dict[str, Any]:
+        """Update playlist title, description, and/or privacy status in place."""
+        existing = self._request(
+            "GET",
+            "playlists",
+            operation=f"reading playlist metadata for '{playlistId}'",
+            params={"part": "snippet,status", "id": playlistId},
+        )
+        items = existing.get("items") or []
+        if not items or not isinstance(items[0], dict):
+            raise YTMusicSyncError(f"Playlist '{playlistId}' was not found.")
+
+        current = items[0]
+        cur_snippet = current.get("snippet") if isinstance(current.get("snippet"), dict) else {}
+        cur_status = current.get("status") if isinstance(current.get("status"), dict) else {}
+
+        new_title = title if title is not None else str(cur_snippet.get("title") or "")
+        new_description = (
+            description if description is not None else str(cur_snippet.get("description") or "")
+        )
+        new_privacy = (
+            privacy_status.lower()
+            if privacy_status is not None
+            else str(cur_status.get("privacyStatus") or "private").lower()
+        )
+
+        updated = self._request(
+            "PUT",
+            "playlists",
+            operation=f"updating playlist '{playlistId}'",
+            params={"part": "snippet,status"},
+            json_body={
+                "id": playlistId,
+                "snippet": {
+                    "title": new_title,
+                    "description": new_description,
+                },
+                "status": {
+                    "privacyStatus": new_privacy,
+                },
+            },
+        )
+        upd_snippet = updated.get("snippet") if isinstance(updated.get("snippet"), dict) else {}
+        upd_status = updated.get("status") if isinstance(updated.get("status"), dict) else {}
+        return {
+            "playlistId": updated.get("id", playlistId),
+            "title": upd_snippet.get("title", new_title),
+            "description": upd_snippet.get("description", new_description),
+            "privacy": str(upd_status.get("privacyStatus", new_privacy)).upper(),
+        }
+
+    def delete_playlist(self, playlistId: str) -> str:
+        """Permanently delete an owned playlist via YouTube Data API v3."""
+        self._request(
+            "DELETE",
+            "playlists",
+            operation=f"deleting playlist '{playlistId}'",
+            params={"id": playlistId},
+        )
+        return "STATUS_SUCCEEDED"
+
+    def get_library_subscriptions(
+        self,
+        limit: int | None = 50,
+        order: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List subscribed channels/artists via YouTube Data API v3."""
+        order_map = {
+            "alphabetical": "alphabetical",
+            "a_to_z": "alphabetical",
+            "z_to_a": "alphabetical",
+            "relevance": "relevance",
+            "recently_added": "relevance",
+            "unread": "unread",
+        }
+        api_order = order_map.get(order.strip().lower()) if isinstance(order, str) and order.strip() else None
+
+        subscriptions: list[dict[str, Any]] = []
+        page_token: str | None = None
+
+        while True:
+            page_size = 50
+            if limit is not None:
+                remaining = limit - len(subscriptions)
+                if remaining <= 0:
+                    break
+                page_size = min(50, remaining)
+
+            params: dict[str, Any] = {
+                "part": "snippet",
+                "mine": "true",
+                "maxResults": page_size,
+            }
+            if api_order:
+                params["order"] = api_order
+            if page_token:
+                params["pageToken"] = page_token
+
+            data = self._request(
+                "GET",
+                "subscriptions",
+                operation="fetching library subscriptions",
+                params=params,
+            )
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                sub_id = item.get("id")
+                snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                resource = (
+                    snippet.get("resourceId")
+                    if isinstance(snippet.get("resourceId"), dict)
+                    else {}
+                )
+                channel_id = resource.get("channelId")
+                title = snippet.get("title")
+                thumbnails = (
+                    snippet.get("thumbnails") if isinstance(snippet.get("thumbnails"), dict) else {}
+                )
+                thumb_url = None
+                for key in ("high", "medium", "default"):
+                    t = thumbnails.get(key)
+                    if isinstance(t, dict) and isinstance(t.get("url"), str):
+                        thumb_url = t["url"]
+                        break
+
+                if isinstance(channel_id, str) and channel_id:
+                    subscriptions.append(
+                        {
+                            "subscriptionId": sub_id if isinstance(sub_id, str) else "",
+                            "channelId": channel_id,
+                            "artist": title if isinstance(title, str) else "",
+                            "description": snippet.get("description", "")
+                            if isinstance(snippet.get("description"), str)
+                            else "",
+                            "subscribedAt": snippet.get("publishedAt")
+                            if isinstance(snippet.get("publishedAt"), str)
+                            else None,
+                            "thumbnailUrl": thumb_url,
+                        }
+                    )
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        if isinstance(order, str) and order.strip().lower() == "z_to_a":
+            subscriptions.reverse()
+
+        return subscriptions
+
+    def subscribe_artist(self, channel_id: str) -> dict[str, Any]:
+        """Subscribe to a single artist/channel via YouTube Data API v3."""
+        try:
+            data = self._request(
+                "POST",
+                "subscriptions",
+                operation=f"subscribing to channel '{channel_id}'",
+                params={"part": "snippet"},
+                json_body={
+                    "snippet": {
+                        "resourceId": {
+                            "kind": "youtube#channel",
+                            "channelId": channel_id,
+                        }
+                    }
+                },
+            )
+            return {
+                "subscriptionId": data.get("id", ""),
+                "channelId": channel_id,
+                "alreadySubscribed": False,
+            }
+        except _YouTubeHTTPError as exc:
+            if exc.status_code in {400, 409} and (
+                "subscriptionDuplicate" in exc.reasons
+                or "already subscribed" in str(exc).lower()
+            ):
+                return {
+                    "subscriptionId": "",
+                    "channelId": channel_id,
+                    "alreadySubscribed": True,
+                }
+            raise
+
+    def unsubscribe_subscription(self, subscription_id: str) -> str:
+        """Delete a subscription by subscription resource ID."""
+        self._request(
+            "DELETE",
+            "subscriptions",
+            operation=f"unsubscribing '{subscription_id}'",
+            params={"id": subscription_id},
+        )
+        return "STATUS_SUCCEEDED"
+
+    def rate_video(self, video_id: str, rating: str) -> str:
+        """Rate a track/video (`like`, `dislike`, or `none`) via YouTube Data API v3."""
+        rating_map = {
+            "LIKE": "like",
+            "DISLIKE": "dislike",
+            "INDIFFERENT": "none",
+            "NONE": "none",
+        }
+        api_rating = rating_map.get(rating.strip().upper())
+        if not api_rating:
+            raise YTMusicSyncError(
+                f"Invalid rating '{rating}'. Must be LIKE, DISLIKE, or INDIFFERENT."
+            )
+        self._request(
+            "POST",
+            "videos/rate",
+            operation=f"rating video '{video_id}' as '{api_rating}'",
+            params={"id": video_id, "rating": api_rating},
+        )
+        return "STATUS_SUCCEEDED"
+
+    def get_liked_songs(self, limit: int | None = 50) -> list[dict[str, Any]]:
+        """List liked tracks/videos via YouTube Data API v3 (`myRating=like`)."""
+        tracks: list[dict[str, Any]] = []
+        page_token: str | None = None
+
+        while True:
+            page_size = 50
+            if limit is not None:
+                remaining = limit - len(tracks)
+                if remaining <= 0:
+                    break
+                page_size = min(50, remaining)
+
+            params: dict[str, Any] = {
+                "part": "snippet,contentDetails",
+                "myRating": "like",
+                "maxResults": page_size,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+
+            data = self._request(
+                "GET",
+                "videos",
+                operation="fetching liked songs",
+                params=params,
+            )
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                vid = item.get("id")
+                snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                content = (
+                    item.get("contentDetails")
+                    if isinstance(item.get("contentDetails"), dict)
+                    else {}
+                )
+                if isinstance(vid, str) and vid:
+                    tracks.append(
+                        {
+                            "videoId": vid,
+                            "title": snippet.get("title", "")
+                            if isinstance(snippet.get("title"), str)
+                            else "",
+                            "channelTitle": snippet.get("channelTitle", "")
+                            if isinstance(snippet.get("channelTitle"), str)
+                            else "",
+                            "duration": content.get("duration")
+                            if isinstance(content.get("duration"), str)
+                            else None,
+                        }
+                    )
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        return tracks
+
 
 def create_search_client() -> YTMusic:
     """Instantiate an unauthenticated YTMusic client for track search.
@@ -667,23 +960,32 @@ def create_playlist_client(
 def create_ytmusic_client(
     *,
     oauth_path: str | Path | None = None,
+    oauth_json: str | None = None,
     client_id: str | None = None,
     client_secret: str | None = None,
 ) -> YTMusic:
-    """Instantiate an authenticated YTMusic client using OAuth environment variables."""
-    resolved_oauth_path, resolved_client_id, resolved_client_secret = _resolve_oauth_config(
-        oauth_path=oauth_path,
+    """Instantiate an authenticated YTMusic client using oauth.json or YTMUSIC_OAUTH_JSON."""
+    resolved_client_id, resolved_client_secret = _resolve_oauth_credentials(
         client_id=client_id,
         client_secret=client_secret,
+    )
+    token = load_refreshing_token(
+        oauth_path=oauth_path,
+        oauth_json=oauth_json,
+        client_id=resolved_client_id,
+        client_secret=resolved_client_secret,
     )
     credentials = OAuthCredentials(
         client_id=resolved_client_id,
         client_secret=resolved_client_secret,
     )
+    auth_arg: str | dict[str, Any] = (
+        str(token._local_cache) if token._local_cache is not None else token.as_dict()
+    )
     return call_ytmusic(
         "client initialization",
         YTMusic,
-        str(resolved_oauth_path),
+        auth_arg,
         oauth_credentials=credentials,
     )
 

@@ -38,13 +38,27 @@ from sixmusic import (
     YTMusicConfigError,
     YTMusicOAuthError,
     YTMusicSyncError,
+    add_to_playlist as _add_to_playlist,
     create_playlist_client,
     create_search_client,
+    create_ytmusic_client,
+    delete_playlist_safe as _delete_playlist_safe,
+    edit_playlist_metadata as _edit_playlist_metadata,
     fetch_bbc_playlist,
     format_sync_summary,
+    get_album_details as _get_album_details,
+    get_artist_details as _get_artist_details,
+    get_library as _get_library,
     match_track,
+    rate_song as _rate_song,
+    remove_from_playlist as _remove_from_playlist,
+    save_album as _save_album,
+    save_artists as _save_artists,
+    save_song_to_library as _save_song_to_library,
+    search_ytmusic as _search_ytmusic,
     sync_playlist,
     sync_sixmusic_playlist,
+    unsubscribe_artists as _unsubscribe_artists,
 )
 from sixmusic.ytmusic_client import (
     DEFAULT_OAUTH_PATH,
@@ -64,8 +78,10 @@ mcp = MCPServer(
     title="BBC Radio 6 Music → YouTube Music",
     instructions=(
         "Tools for reading BBC Radio 6 Music and other BBC playlist pages, "
-        "matching tracks on YouTube Music, idempotently syncing BBC playlists, "
-        "and creating or updating arbitrary YouTube Music playlists."
+        "searching YouTube Music (songs, artists, albums, playlists), idempotently "
+        "syncing BBC playlists, managing YouTube Music playlists (create, edit, "
+        "append, remove, delete), subscribing to artists, rating/saving tracks "
+        "and albums, and reading the authenticated YouTube Music library."
     ),
 )
 
@@ -405,6 +421,474 @@ def get_playlist(
         "track_count": len(tracks),
         "tracks": tracks,
     }
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Save (Subscribe to) Artists on YouTube Music",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def save_artists(
+    artists: list[str],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Subscribe to one or more artists in YouTube Music with strict name matching.
+
+    Resolves each artist name strictly (case/diacritic-insensitive, allowing
+    leading 'The' variance) — unmatched or ambiguous names are reported rather
+    than guessed. Checks existing library subscriptions first so already
+    subscribed artists are skipped idempotently. Pass `dry_run=True` to preview
+    resolution and dedupe without subscribing.
+    """
+    if not artists:
+        raise ToolError("'artists' must contain at least one artist name.")
+
+    try:
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _save_artists(
+            search_client,
+            api_client,
+            artists,
+            dry_run=dry_run,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get YouTube Music Library Subscriptions",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def get_library_subscriptions(
+    limit: int | None = 50,
+    order: Literal[
+        "alphabetical", "relevance", "unread", "a_to_z", "z_to_a", "recently_added"
+    ]
+    | None = None,
+) -> dict[str, Any]:
+    """List artists/channels currently subscribed in your YouTube Music library.
+
+    Pass `limit=None` to return all subscriptions. Requires server-side YouTube
+    OAuth credentials.
+    """
+    try:
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        subs = api_client.get_library_subscriptions(limit=limit, order=order)
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+    items = [
+        {
+            "subscription_id": s.get("subscriptionId"),
+            "channel_id": s.get("channelId"),
+            "name": s.get("artist"),
+            "description": s.get("description", ""),
+            "subscribed_at": s.get("subscribedAt"),
+            "thumbnail_url": s.get("thumbnailUrl"),
+        }
+        for s in (subs or [])
+        if isinstance(s, dict)
+    ]
+    return {"count": len(items), "subscriptions": items}
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Search YouTube Music",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def search_ytmusic(
+    query: str,
+    filter: Literal["songs", "videos", "albums", "artists", "playlists"] | None = None,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Search YouTube Music across songs, videos, albums, artists, or playlists.
+
+    Does not require YouTube OAuth credentials.
+    """
+    try:
+        search_client = create_search_client()
+        return _search_ytmusic(search_client, query, filter=filter, limit=limit)
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Rate Song on YouTube Music",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def rate_song(
+    rating: Literal["LIKE", "DISLIKE", "INDIFFERENT"] = "LIKE",
+    artist: str | None = None,
+    title: str | None = None,
+    video_id: str | None = None,
+) -> dict[str, Any]:
+    """Like, dislike, or clear rating (`INDIFFERENT`) on a YouTube Music track.
+
+    Provide either `video_id` directly, or both `artist` and `title` (matched
+    strictly via YouTube Music search — never guesses). Note: `LIKE` adds the
+    track to Liked Songs.
+    """
+    try:
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _rate_song(
+            search_client,
+            api_client,
+            rating=rating,
+            artist=artist,
+            title=title,
+            video_id=video_id,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Save Song to YouTube Music Library",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def save_song_to_library(
+    artist: str,
+    title: str,
+    remove: bool = False,
+) -> dict[str, Any]:
+    """Add (or remove with `remove=True`) an individual song in your YouTube Music library.
+
+    Resolves artist+title strictly and handles YouTube Music library feedback
+    tokens internally. Uses YouTube Music's unofficial library-status endpoint.
+    """
+    try:
+        ytm_client = create_ytmusic_client(oauth_path=resolve_oauth_path())
+        return _save_song_to_library(ytm_client, artist=artist, title=title, remove=remove)
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Save Album to YouTube Music Library",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def save_album(
+    artist: str,
+    album: str,
+    remove: bool = False,
+) -> dict[str, Any]:
+    """Save (or remove with `remove=True`) an album in your YouTube Music library.
+
+    Resolves artist+album strictly and saves the album's audio playlist ID.
+    Reports unmatched or ambiguous albums instead of guessing.
+    """
+    try:
+        search_client = create_search_client()
+        ytm_client = create_ytmusic_client(oauth_path=resolve_oauth_path())
+        return _save_album(
+            search_client,
+            ytm_client,
+            artist=artist,
+            album=album,
+            remove=remove,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Edit YouTube Music Playlist Metadata",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def edit_playlist(
+    playlist_id: str | None = None,
+    playlist_name: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    privacy: Literal["PRIVATE", "PUBLIC", "UNLISTED"] | None = None,
+) -> dict[str, Any]:
+    """Rename or update the description/privacy of an existing YouTube Music playlist.
+
+    Identify the playlist by `playlist_id` or `playlist_name`. Unspecified
+    fields preserve their current values.
+    """
+    try:
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _edit_playlist_metadata(
+            api_client,
+            playlist_id=playlist_id,
+            playlist_name=playlist_name,
+            title=title,
+            description=description,
+            privacy=privacy,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get YouTube Music Library Collection",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def get_library(
+    kind: Literal["playlists", "subscriptions", "liked_songs", "artists", "albums", "songs"],
+    limit: int | None = 50,
+    order: str | None = None,
+) -> dict[str, Any]:
+    """Read items from your YouTube Music library by collection `kind`.
+
+    Supports `playlists`, `subscriptions`, `liked_songs`, `artists`, `albums`,
+    and `songs`. `playlists`, `subscriptions`, and `liked_songs` use the
+    official YouTube Data API v3; `artists`, `albums`, and `songs` use
+    ytmusicapi OAuth.
+    """
+    try:
+        oauth_path = resolve_oauth_path()
+        api_client = create_playlist_client(oauth_path=oauth_path)
+        return _get_library(
+            api_client,
+            lambda: create_ytmusic_client(oauth_path=oauth_path),
+            kind=kind,
+            limit=limit,
+            order=order,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Add Tracks to YouTube Music Playlist",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def add_to_playlist(
+    playlist_id: str | None = None,
+    playlist_name: str | None = None,
+    video_ids: list[str] | None = None,
+    tracks: list[dict[str, str]] | None = None,
+    allow_duplicates: bool = False,
+) -> dict[str, Any]:
+    """Append tracks to an existing YouTube Music playlist without replacing its contents.
+
+    Accepts `video_ids` and/or `tracks` (`[{"artist": "...", "title": "..."}]`).
+    Skips tracks already present unless `allow_duplicates=True` and reports any
+    unmatched tracks explicitly.
+    """
+    try:
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _add_to_playlist(
+            search_client,
+            api_client,
+            playlist_id=playlist_id,
+            playlist_name=playlist_name,
+            video_ids=video_ids,
+            tracks=tracks,
+            allow_duplicates=allow_duplicates,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Remove Tracks from YouTube Music Playlist",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def remove_from_playlist(
+    playlist_id: str | None = None,
+    playlist_name: str | None = None,
+    video_ids: list[str] | None = None,
+    tracks: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Remove specific tracks from an existing YouTube Music playlist.
+
+    Identify the playlist by `playlist_id` or `playlist_name`, and pass
+    `video_ids` and/or `tracks` (`[{"artist": "...", "title": "..."}]`).
+    """
+    try:
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _remove_from_playlist(
+            search_client,
+            api_client,
+            playlist_id=playlist_id,
+            playlist_name=playlist_name,
+            video_ids=video_ids,
+            tracks=tracks,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get YouTube Music Artist Overview",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def get_artist(
+    artist_name: str | None = None,
+    channel_id: str | None = None,
+) -> dict[str, Any]:
+    """Get an artist's top songs, albums, singles, and related artists on YouTube Music.
+
+    Pass either `artist_name` (strictly matched) or `channel_id` / `browse_id`.
+    Does not require YouTube OAuth credentials.
+    """
+    try:
+        search_client = create_search_client()
+        return _get_artist_details(
+            search_client,
+            artist_name=artist_name,
+            channel_id=channel_id,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Get YouTube Music Album Tracklist",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
+    )
+)
+def get_album(
+    artist: str | None = None,
+    album: str | None = None,
+    browse_id: str | None = None,
+) -> dict[str, Any]:
+    """Get an album's metadata, audioPlaylistId, and full tracklist on YouTube Music.
+
+    Pass either `browse_id` or both `artist` and `album`. Does not require
+    YouTube OAuth credentials.
+    """
+    try:
+        search_client = create_search_client()
+        return _get_album_details(
+            search_client,
+            artist=artist,
+            album=album,
+            browse_id=browse_id,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Delete YouTube Music Playlist (Destructive)",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+)
+def delete_playlist(
+    playlist_id: str | None = None,
+    playlist_name: str | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Permanently delete an owned YouTube Music playlist.
+
+    DESTRUCTIVE: Only call with `confirm=True` after explicit user confirmation.
+    When `confirm=False` (default), resolves the playlist and returns a preview
+    without deleting anything.
+    """
+    try:
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _delete_playlist_safe(
+            api_client,
+            playlist_id=playlist_id,
+            playlist_name=playlist_name,
+            confirm=confirm,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Unsubscribe from YouTube Music Artists (Destructive)",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+)
+def unsubscribe_artists(
+    artists: list[str] | None = None,
+    channel_ids: list[str] | None = None,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """Unsubscribe from one or more artists/channels in your YouTube Music library.
+
+    DESTRUCTIVE: Only call with `confirm=True` after explicit user confirmation.
+    When `confirm=False` (default), resolves matching subscriptions and returns
+    a preview without unsubscribing.
+    """
+    try:
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _unsubscribe_artists(
+            search_client,
+            api_client,
+            artists=artists,
+            channel_ids=channel_ids,
+            confirm=confirm,
+        )
+    except (SixMusicError, requests.RequestException) as exc:
+        _raise_tool_error(exc)
 
 
 class BearerAuthASGIMiddleware:

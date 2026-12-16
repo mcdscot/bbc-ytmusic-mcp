@@ -71,8 +71,26 @@ class TestMCPServerTools(unittest.TestCase):
                 "sync_sixmusic_to_ytmusic",
                 "create_playlist",
                 "get_playlist",
+                "save_artists",
+                "get_library_subscriptions",
+                "search_ytmusic",
+                "rate_song",
+                "save_song_to_library",
+                "save_album",
+                "edit_playlist",
+                "get_library",
+                "add_to_playlist",
+                "remove_from_playlist",
+                "get_artist",
+                "get_album",
+                "delete_playlist",
+                "unsubscribe_artists",
             },
         )
+        destructive = {
+            t.name for t in tools if t.annotations and t.annotations.destructive_hint is True
+        }
+        self.assertEqual(destructive, {"delete_playlist", "unsubscribe_artists"})
 
     def test_get_bbc_6music_playlist_returns_structured_payload(self) -> None:
         with patch("mcp_server.fetch_bbc_playlist", return_value=self._sample_playlist()):
