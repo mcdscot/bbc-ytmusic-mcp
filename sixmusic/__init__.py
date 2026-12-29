@@ -36,6 +36,7 @@ from sixmusic.models import (
     Track,
     YTMusicConfigError,
     YTMusicOAuthError,
+    YTMusicQuotaError,
     YTMusicSyncError,
 )
 from sixmusic.sync import format_sync_summary, sync_sixmusic_playlist
@@ -61,6 +62,7 @@ __all__ = [
     "YouTubeDataPlaylistClient",
     "YTMusicConfigError",
     "YTMusicOAuthError",
+    "YTMusicQuotaError",
     "YTMusicSyncError",
     "add_to_playlist",
     "create_playlist_client",

@@ -231,6 +231,71 @@ class TestMCPServerTools(unittest.TestCase):
             with self.assertRaises(ToolError):
                 mcp_server.get_playlist(playlist_name="Does Not Exist")
 
+    def test_save_album_and_save_song_mcp_tools_use_data_api_never_ytmusic_oauth(self) -> None:
+        from tests.test_library import FakeDataAPIClient, FakeSearchClient
+
+        search_client = FakeSearchClient(
+            search_responses={
+                ("Bicep Isles", "albums"): [
+                    {
+                        "resultType": "album",
+                        "title": "Isles",
+                        "artists": [{"name": "Bicep"}],
+                        "browseId": "MPREb_ISLES",
+                        "year": "2021",
+                    }
+                ],
+                ("Erika de Casier Whispers", "songs"): [
+                    {
+                        "resultType": "song",
+                        "videoId": "vid_whispers",
+                        "title": "Whispers",
+                        "artists": [{"name": "Erika de Casier"}],
+                    }
+                ],
+            },
+            albums={
+                "MPREb_ISLES": {
+                    "title": "Isles",
+                    "artists": [{"name": "Bicep"}],
+                    "year": "2021",
+                    "audioPlaylistId": "OLAK5uy_ISLES",
+                    "tracks": [
+                        {"videoId": "v_atlas", "title": "Atlas"},
+                        {"videoId": "v_apricots", "title": "Apricots"},
+                    ],
+                }
+            },
+        )
+        api_client = FakeDataAPIClient()
+
+        with (
+            patch("mcp_server.create_search_client", return_value=search_client),
+            patch("mcp_server.create_playlist_client", return_value=api_client),
+            patch(
+                "mcp_server.create_ytmusic_client",
+                side_effect=AssertionError("Write tools must never call create_ytmusic_client"),
+            ),
+        ):
+            album_res = mcp_server.save_album(artist="Bicep", album="Isles")
+            self.assertEqual(album_res["status"], "added_to_playlist")
+            self.assertEqual(album_res["playlist_name"], "Saved Albums")
+            self.assertEqual(album_res["counts"]["added"], 2)
+            self.assertEqual(album_res["quota_units_spent"], 151)
+            json.dumps(album_res)
+
+            song_res = mcp_server.save_song_to_library(artist="Erika de Casier", title="Whispers")
+            self.assertEqual(song_res["status"], "added_to_playlist")
+            self.assertEqual(song_res["playlist_name"], "Saved Songs")
+            self.assertEqual(song_res["video_id"], "vid_whispers")
+            json.dumps(song_res)
+
+            by_vid_res = mcp_server.save_song_to_library(video_id="vid_direct_1")
+            self.assertEqual(by_vid_res["status"], "added_to_playlist")
+            self.assertEqual(by_vid_res["video_id"], "vid_direct_1")
+            self.assertEqual(api_client.rated_videos, [])
+            json.dumps(by_vid_res)
+
     def test_oauth_errors_raise_clear_tool_error_for_mcp_host(self) -> None:
         with patch(
             "mcp_server.sync_sixmusic_playlist",

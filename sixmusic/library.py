@@ -3,30 +3,51 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
-
-from ytmusicapi.models.content.enums import LikeStatus
+from typing import Any, Callable, TypeVar
 
 from sixmusic.matcher import (
     SearchClient,
     _extract_result_artists,
     _match_artists,
     _match_titles,
-    _pick_best_candidate,
     _strip_leading_the,
     match_track,
     normalize_text,
 )
-from sixmusic.models import Track, YTMusicSyncError
-from sixmusic.ytmusic_client import VALID_PRIVACY_STATUSES, call_ytmusic
+from sixmusic.models import (
+    Track,
+    YTMusicConfigError,
+    YTMusicOAuthError,
+    YTMusicQuotaError,
+    YTMusicSyncError,
+)
+from sixmusic.ytmusic_client import (
+    QUOTA_COST_READ,
+    QUOTA_COST_WRITE,
+    VALID_PRIVACY_STATUSES,
+    call_ytmusic,
+)
 
 DEFAULT_SUBSCRIBE_DELAY_SECONDS = 0.35
+
+SAVED_ALBUMS_PLAYLIST_NAME = "Saved Albums"
+SAVED_ALBUMS_PLAYLIST_DESCRIPTION = (
+    "Album tracks saved via ytmusic-mcp "
+    "(YouTube Data API v3 equivalent of library albums)."
+)
+SAVED_SONGS_PLAYLIST_NAME = "Saved Songs"
+SAVED_SONGS_PLAYLIST_DESCRIPTION = (
+    "Songs saved via ytmusic-mcp "
+    "(YouTube Data API v3 equivalent of library songs)."
+)
 
 VALID_SEARCH_FILTERS = frozenset({"songs", "videos", "albums", "artists", "playlists"})
 VALID_RATINGS = frozenset({"LIKE", "DISLIKE", "INDIFFERENT"})
 VALID_LIBRARY_KINDS = frozenset(
     {"playlists", "subscriptions", "liked_songs", "artists", "albums", "songs"}
 )
+
+_T = TypeVar("_T")
 
 
 def _strict_artist_name_match(query_name: str, candidate_name: str) -> bool:
@@ -388,6 +409,557 @@ def search_ytmusic(
     }
 
 
+class _QuotaTracker:
+    """Track YouTube Data API v3 quota units per endpoint category."""
+
+    def __init__(self, api_client: Any) -> None:
+        self._client = api_client
+        self._has_counter = isinstance(getattr(api_client, "quota_units_used", None), int)
+        self.breakdown: dict[str, int] = {}
+
+    @property
+    def total(self) -> int:
+        return sum(self.breakdown.values())
+
+    def run(self, bucket: str, fallback_units: int, fn: Callable[[], _T]) -> _T:
+        before = self._client.quota_units_used if self._has_counter else 0
+        try:
+            result = fn()
+        except YTMusicQuotaError:
+            if self._has_counter:
+                spent = max(0, self._client.quota_units_used - before)
+                if spent:
+                    self.breakdown[bucket] = self.breakdown.get(bucket, 0) + spent
+            raise
+        except (YTMusicOAuthError, YTMusicConfigError):
+            raise
+        except Exception:
+            if self._has_counter:
+                spent = max(0, self._client.quota_units_used - before)
+                if spent:
+                    self.breakdown[bucket] = self.breakdown.get(bucket, 0) + spent
+            else:
+                self.breakdown[bucket] = self.breakdown.get(bucket, 0) + fallback_units
+            raise
+        else:
+            spent = (
+                max(0, self._client.quota_units_used - before)
+                if self._has_counter
+                else fallback_units
+            )
+            self.breakdown[bucket] = self.breakdown.get(bucket, 0) + spent
+            return result
+
+
+def _find_owned_playlist_id_exact(
+    playlists: list[dict[str, Any]] | None,
+    playlist_title: str,
+) -> str | None:
+    """Find an owned playlist by exact title from `playlists.list?mine=true` results."""
+    fallback_id: str | None = None
+    for item in playlists or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("title") != playlist_title:
+            continue
+        pid = item.get("playlistId")
+        if not isinstance(pid, str) or not pid:
+            continue
+        if item.get("owned") is True:
+            return pid
+        if item.get("owned") is not False and fallback_id is None:
+            fallback_id = pid
+    return fallback_id
+
+
+def _build_track_result_base(entry: dict[str, Any]) -> dict[str, Any]:
+    base: dict[str, Any] = {}
+    if entry.get("track_number") is not None:
+        base["track_number"] = entry["track_number"]
+    if isinstance(entry.get("title"), str) and entry["title"]:
+        base["title"] = entry["title"]
+    if isinstance(entry.get("artists"), list) and entry["artists"]:
+        base["artists"] = list(entry["artists"])
+    raw_vid = entry.get("video_id")
+    base["video_id"] = raw_vid.strip() if isinstance(raw_vid, str) and raw_vid.strip() else None
+    return base
+
+
+def _write_tracks_to_named_playlist(
+    api_client: Any,
+    *,
+    playlist_name: str,
+    playlist_description: str,
+    track_entries: list[dict[str, Any]],
+    remove: bool = False,
+) -> dict[str, Any]:
+    """Append or remove tracks one-by-one in a named private Data API playlist.
+
+    Creates the playlist if missing (when `remove=False`), reads existing items
+    for idempotent dedupe, reports per-track outcomes and YouTube Data API v3
+    quota cost, and stops immediately with an explicit partial report if daily
+    quota runs out mid-operation.
+    """
+    tracker = _QuotaTracker(api_client)
+    playlist_id: str | None = None
+    playlist_created = False
+    quota_exceeded = False
+    quota_error_message: str | None = None
+    track_results: list[dict[str, Any]] = []
+
+    if remove:
+        counts: dict[str, int] = {"removed": 0, "not_in_playlist": 0, "error": 0}
+        try:
+            playlists = tracker.run(
+                "playlists_list",
+                QUOTA_COST_READ,
+                lambda: call_ytmusic(
+                    "fetching library playlists",
+                    api_client.get_library_playlists,
+                    limit=None,
+                ),
+            )
+        except YTMusicQuotaError as exc:
+            quota_exceeded = True
+            quota_error_message = str(exc)
+            for entry in track_entries:
+                counts["error"] += 1
+                track_results.append(
+                    {**_build_track_result_base(entry), "status": "error", "error": str(exc)}
+                )
+            return {
+                "status": "quota_exceeded",
+                "playlist_name": playlist_name,
+                "playlist_id": None,
+                "playlist_created": False,
+                "playlist_privacy": "PRIVATE",
+                "counts": counts,
+                "tracks": track_results,
+                "quota_units_spent": tracker.total,
+                "quota_breakdown": dict(tracker.breakdown),
+                "quota_exceeded": True,
+                "quota_error": quota_error_message,
+            }
+
+        playlist_id = _find_owned_playlist_id_exact(playlists, playlist_name)
+        if playlist_id is None:
+            for entry in track_entries:
+                base = _build_track_result_base(entry)
+                if base["video_id"] is None:
+                    counts["error"] += 1
+                    track_results.append(
+                        {
+                            **base,
+                            "status": "error",
+                            "error": "Track has no playable videoId on YouTube Music.",
+                        }
+                    )
+                else:
+                    counts["not_in_playlist"] += 1
+                    track_results.append({**base, "status": "not_in_playlist"})
+            status = "not_in_playlist" if counts["not_in_playlist"] > 0 else "error"
+            return {
+                "status": status,
+                "playlist_name": playlist_name,
+                "playlist_id": None,
+                "playlist_created": False,
+                "playlist_privacy": "PRIVATE",
+                "counts": counts,
+                "tracks": track_results,
+                "quota_units_spent": tracker.total,
+                "quota_breakdown": dict(tracker.breakdown),
+                "quota_exceeded": False,
+                "quota_error": None,
+            }
+
+        try:
+            playlist_data = tracker.run(
+                "playlist_items_list",
+                QUOTA_COST_READ,
+                lambda: call_ytmusic(
+                    f"fetching playlist '{playlist_name}'",
+                    api_client.get_playlist,
+                    playlist_id,
+                    limit=None,
+                ),
+            )
+        except YTMusicQuotaError as exc:
+            quota_exceeded = True
+            quota_error_message = str(exc)
+            for entry in track_entries:
+                counts["error"] += 1
+                track_results.append(
+                    {**_build_track_result_base(entry), "status": "error", "error": str(exc)}
+                )
+            return {
+                "status": "quota_exceeded",
+                "playlist_name": playlist_name,
+                "playlist_id": playlist_id,
+                "playlist_created": False,
+                "playlist_privacy": "PRIVATE",
+                "counts": counts,
+                "tracks": track_results,
+                "quota_units_spent": tracker.total,
+                "quota_breakdown": dict(tracker.breakdown),
+                "quota_exceeded": True,
+                "quota_error": quota_error_message,
+            }
+
+        set_ids_by_video: dict[str, list[str]] = {}
+        for item in playlist_data.get("tracks") or []:
+            if not isinstance(item, dict):
+                continue
+            vid = item.get("videoId")
+            set_vid = item.get("setVideoId")
+            if isinstance(vid, str) and vid and isinstance(set_vid, str) and set_vid:
+                set_ids_by_video.setdefault(vid, []).append(set_vid)
+
+        stopped_reason: str | None = None
+        for entry in track_entries:
+            base = _build_track_result_base(entry)
+            vid = base["video_id"]
+            if stopped_reason is not None:
+                counts["error"] += 1
+                track_results.append({**base, "status": "error", "error": stopped_reason})
+                continue
+            if vid is None:
+                counts["error"] += 1
+                track_results.append(
+                    {
+                        **base,
+                        "status": "error",
+                        "error": "Track has no playable videoId on YouTube Music.",
+                    }
+                )
+                continue
+            matching_set_ids = set_ids_by_video.get(vid, [])
+            if not matching_set_ids:
+                counts["not_in_playlist"] += 1
+                track_results.append({**base, "status": "not_in_playlist"})
+                continue
+
+            removed_any_for_track = False
+            track_err: str | None = None
+            for set_vid in list(matching_set_ids):
+                try:
+                    tracker.run(
+                        "playlist_items_delete",
+                        QUOTA_COST_WRITE,
+                        lambda v=vid, sv=set_vid: call_ytmusic(
+                            f"removing track '{v}' from playlist '{playlist_name}'",
+                            api_client.remove_playlist_items,
+                            playlist_id,
+                            [{"videoId": v, "setVideoId": sv}],
+                        ),
+                    )
+                    matching_set_ids.remove(set_vid)
+                    removed_any_for_track = True
+                except YTMusicQuotaError as exc:
+                    quota_exceeded = True
+                    quota_error_message = str(exc)
+                    stopped_reason = (
+                        "Not attempted: stopped after YouTube Data API daily quota was exceeded."
+                    )
+                    track_err = str(exc)
+                    break
+                except (YTMusicOAuthError, YTMusicConfigError) as exc:
+                    if counts["removed"] == 0 and not removed_any_for_track:
+                        raise
+                    stopped_reason = f"Not attempted: stopped after error ({exc})."
+                    track_err = str(exc)
+                    break
+                except Exception as exc:
+                    track_err = str(exc)
+                    break
+
+            if not matching_set_ids:
+                set_ids_by_video.pop(vid, None)
+
+            if track_err is not None:
+                counts["error"] += 1
+                track_results.append({**base, "status": "error", "error": track_err})
+            else:
+                counts["removed"] += 1
+                track_results.append({**base, "status": "removed"})
+
+        if quota_exceeded:
+            status = (
+                "partial_quota_exceeded"
+                if (counts["removed"] > 0 or counts["not_in_playlist"] > 0)
+                else "quota_exceeded"
+            )
+        elif counts["error"] > 0:
+            status = (
+                "partial_error"
+                if (counts["removed"] > 0 or counts["not_in_playlist"] > 0)
+                else "error"
+            )
+        elif counts["removed"] > 0:
+            status = "removed_from_playlist"
+        else:
+            status = "not_in_playlist"
+
+        return {
+            "status": status,
+            "playlist_name": playlist_name,
+            "playlist_id": playlist_id,
+            "playlist_created": False,
+            "playlist_privacy": "PRIVATE",
+            "counts": counts,
+            "tracks": track_results,
+            "quota_units_spent": tracker.total,
+            "quota_breakdown": dict(tracker.breakdown),
+            "quota_exceeded": quota_exceeded,
+            "quota_error": quota_error_message,
+        }
+
+    # remove=False (append tracks to named private playlist)
+    counts = {"added": 0, "already_present": 0, "error": 0}
+    has_any_valid_video = any(
+        isinstance(e.get("video_id"), str) and e["video_id"].strip() for e in track_entries
+    )
+    if not has_any_valid_video:
+        for entry in track_entries:
+            counts["error"] += 1
+            track_results.append(
+                {
+                    **_build_track_result_base(entry),
+                    "status": "error",
+                    "error": "Track has no playable videoId on YouTube Music.",
+                }
+            )
+        return {
+            "status": "error",
+            "playlist_name": playlist_name,
+            "playlist_id": None,
+            "playlist_created": False,
+            "playlist_privacy": "PRIVATE",
+            "counts": counts,
+            "tracks": track_results,
+            "quota_units_spent": 0,
+            "quota_breakdown": {},
+            "quota_exceeded": False,
+            "quota_error": None,
+        }
+
+    try:
+        playlists = tracker.run(
+            "playlists_list",
+            QUOTA_COST_READ,
+            lambda: call_ytmusic(
+                "fetching library playlists",
+                api_client.get_library_playlists,
+                limit=None,
+            ),
+        )
+    except YTMusicQuotaError as exc:
+        quota_exceeded = True
+        quota_error_message = str(exc)
+        for entry in track_entries:
+            counts["error"] += 1
+            track_results.append(
+                {**_build_track_result_base(entry), "status": "error", "error": str(exc)}
+            )
+        return {
+            "status": "quota_exceeded",
+            "playlist_name": playlist_name,
+            "playlist_id": None,
+            "playlist_created": False,
+            "playlist_privacy": "PRIVATE",
+            "counts": counts,
+            "tracks": track_results,
+            "quota_units_spent": tracker.total,
+            "quota_breakdown": dict(tracker.breakdown),
+            "quota_exceeded": True,
+            "quota_error": quota_error_message,
+        }
+
+    playlist_id = _find_owned_playlist_id_exact(playlists, playlist_name)
+    existing_ids: set[str] = set()
+
+    if playlist_id is None:
+        try:
+            created_id = tracker.run(
+                "playlists_insert",
+                QUOTA_COST_WRITE,
+                lambda: call_ytmusic(
+                    f"creating playlist '{playlist_name}'",
+                    api_client.create_playlist,
+                    title=playlist_name,
+                    description=playlist_description,
+                    privacy_status="PRIVATE",
+                    video_ids=None,
+                ),
+            )
+        except YTMusicQuotaError as exc:
+            quota_exceeded = True
+            quota_error_message = str(exc)
+            for entry in track_entries:
+                counts["error"] += 1
+                track_results.append(
+                    {**_build_track_result_base(entry), "status": "error", "error": str(exc)}
+                )
+            return {
+                "status": "quota_exceeded",
+                "playlist_name": playlist_name,
+                "playlist_id": None,
+                "playlist_created": False,
+                "playlist_privacy": "PRIVATE",
+                "counts": counts,
+                "tracks": track_results,
+                "quota_units_spent": tracker.total,
+                "quota_breakdown": dict(tracker.breakdown),
+                "quota_exceeded": True,
+                "quota_error": quota_error_message,
+            }
+        if not isinstance(created_id, str) or not created_id:
+            raise YTMusicSyncError(
+                f"Unexpected response while creating playlist '{playlist_name}': {created_id!r}"
+            )
+        playlist_id = created_id
+        playlist_created = True
+    else:
+        try:
+            playlist_data = tracker.run(
+                "playlist_items_list",
+                QUOTA_COST_READ,
+                lambda: call_ytmusic(
+                    f"fetching playlist '{playlist_name}'",
+                    api_client.get_playlist,
+                    playlist_id,
+                    limit=None,
+                ),
+            )
+        except YTMusicQuotaError as exc:
+            quota_exceeded = True
+            quota_error_message = str(exc)
+            for entry in track_entries:
+                counts["error"] += 1
+                track_results.append(
+                    {**_build_track_result_base(entry), "status": "error", "error": str(exc)}
+                )
+            return {
+                "status": "quota_exceeded",
+                "playlist_name": playlist_name,
+                "playlist_id": playlist_id,
+                "playlist_created": False,
+                "playlist_privacy": "PRIVATE",
+                "counts": counts,
+                "tracks": track_results,
+                "quota_units_spent": tracker.total,
+                "quota_breakdown": dict(tracker.breakdown),
+                "quota_exceeded": True,
+                "quota_error": quota_error_message,
+            }
+        for item in playlist_data.get("tracks") or []:
+            if isinstance(item, dict) and isinstance(item.get("videoId"), str):
+                existing_ids.add(item["videoId"])
+
+    stopped_reason = None
+    for entry in track_entries:
+        base = _build_track_result_base(entry)
+        vid = base["video_id"]
+        if stopped_reason is not None:
+            counts["error"] += 1
+            track_results.append({**base, "status": "error", "error": stopped_reason})
+            continue
+        if vid is None:
+            counts["error"] += 1
+            track_results.append(
+                {
+                    **base,
+                    "status": "error",
+                    "error": "Track has no playable videoId on YouTube Music.",
+                }
+            )
+            continue
+        if vid in existing_ids:
+            counts["already_present"] += 1
+            track_results.append({**base, "status": "already_present"})
+            continue
+
+        try:
+            add_resp = tracker.run(
+                "playlist_items_insert",
+                QUOTA_COST_WRITE,
+                lambda v=vid: call_ytmusic(
+                    f"adding track '{v}' to playlist '{playlist_name}'",
+                    api_client.add_playlist_items,
+                    playlist_id,
+                    [v],
+                    duplicates=False,
+                ),
+            )
+        except YTMusicQuotaError as exc:
+            quota_exceeded = True
+            quota_error_message = str(exc)
+            stopped_reason = (
+                "Not attempted: stopped after YouTube Data API daily quota was exceeded."
+            )
+            counts["error"] += 1
+            track_results.append({**base, "status": "error", "error": str(exc)})
+            continue
+        except (YTMusicOAuthError, YTMusicConfigError) as exc:
+            if counts["added"] == 0:
+                raise
+            stopped_reason = f"Not attempted: stopped after error ({exc})."
+            counts["error"] += 1
+            track_results.append({**base, "status": "error", "error": str(exc)})
+            continue
+        except Exception as exc:
+            counts["error"] += 1
+            track_results.append({**base, "status": "error", "error": str(exc)})
+            continue
+
+        edit_results = (
+            add_resp.get("playlistEditResults") if isinstance(add_resp, dict) else None
+        )
+        was_already_present = bool(
+            isinstance(edit_results, list)
+            and edit_results
+            and isinstance(edit_results[0], dict)
+            and edit_results[0].get("alreadyPresent")
+        )
+        existing_ids.add(vid)
+        if was_already_present:
+            counts["already_present"] += 1
+            track_results.append({**base, "status": "already_present"})
+        else:
+            counts["added"] += 1
+            track_results.append({**base, "status": "added"})
+
+    if quota_exceeded:
+        status = (
+            "partial_quota_exceeded"
+            if (counts["added"] > 0 or counts["already_present"] > 0)
+            else "quota_exceeded"
+        )
+    elif counts["error"] > 0:
+        status = (
+            "partial_error"
+            if (counts["added"] > 0 or counts["already_present"] > 0)
+            else "error"
+        )
+    elif counts["added"] > 0:
+        status = "added_to_playlist"
+    else:
+        status = "already_in_playlist"
+
+    return {
+        "status": status,
+        "playlist_name": playlist_name,
+        "playlist_id": playlist_id,
+        "playlist_created": playlist_created,
+        "playlist_privacy": "PRIVATE",
+        "counts": counts,
+        "tracks": track_results,
+        "quota_units_spent": tracker.total,
+        "quota_breakdown": dict(tracker.breakdown),
+        "quota_exceeded": quota_exceeded,
+        "quota_error": quota_error_message,
+    }
+
+
 def rate_song(
     search_client: SearchClient,
     api_client: Any,
@@ -397,7 +969,7 @@ def rate_song(
     title: str | None = None,
     video_id: str | None = None,
 ) -> dict[str, Any]:
-    """Rate a track (`LIKE`, `DISLIKE`, `INDIFFERENT`) by video_id or strict artist+title match."""
+    """Rate a track (`LIKE`, `DISLIKE`, `INDIFFERENT`) via YouTube Data API v3 `videos.rate`."""
     norm_rating = rating.strip().upper()
     if norm_rating not in VALID_RATINGS:
         raise YTMusicSyncError(
@@ -422,6 +994,7 @@ def rate_song(
                 "artist": clean_artist,
                 "title": clean_title,
                 "video_id": None,
+                "quota_units_spent": 0,
             }
         clean_vid = matched.video_id
         matched_info = {
@@ -430,16 +1003,22 @@ def rate_song(
             "result_type": matched.result_type,
         }
 
-    call_ytmusic(
-        f"rating video '{clean_vid}' as {norm_rating}",
-        api_client.rate_video,
-        clean_vid,
-        norm_rating,
+    tracker = _QuotaTracker(api_client)
+    tracker.run(
+        "videos_rate",
+        QUOTA_COST_WRITE,
+        lambda: call_ytmusic(
+            f"rating video '{clean_vid}' as {norm_rating}",
+            api_client.rate_video,
+            clean_vid,
+            norm_rating,
+        ),
     )
     payload: dict[str, Any] = {
         "status": "rated",
         "rating": norm_rating,
         "video_id": clean_vid,
+        "quota_units_spent": tracker.total,
     }
     if matched_info:
         payload.update(matched_info)
@@ -447,92 +1026,170 @@ def rate_song(
 
 
 def save_song_to_library(
-    ytm_auth_client: Any,
+    search_client: SearchClient,
+    api_client: Any,
     *,
-    artist: str,
-    title: str,
+    artist: str | None = None,
+    title: str | None = None,
+    video_id: str | None = None,
     remove: bool = False,
 ) -> dict[str, Any]:
-    """Add or remove a track from the YouTube Music library using feedback tokens."""
-    clean_artist = artist.strip()
-    clean_title = title.strip()
-    if not clean_artist or not clean_title:
-        raise YTMusicSyncError("Both 'artist' and 'title' must be non-empty.")
+    """Append (or remove) a track in the private 'Saved Songs' playlist via YouTube Data API v3.
 
-    query = f"{clean_artist} {clean_title}"
-    raw_results = call_ytmusic(
-        f"searching library tokens for '{query}'",
-        ytm_auth_client.search,
-        query,
-        filter="songs",
-    )
+    YouTube Data API v3 does not expose a native YouTube Music library-song save,
+    and `videos.rate` would pollute Liked Songs. Instead, this tool maintains a
+    private 'Saved Songs' playlist with strict matching, dedupe, and quota reporting.
+    """
+    clean_vid = video_id.strip() if isinstance(video_id, str) else ""
+    clean_artist = artist.strip() if isinstance(artist, str) else ""
+    clean_title = title.strip() if isinstance(title, str) else ""
 
-    track = Track(artist=clean_artist, title=clean_title, list_tier="A")
-    matched = _pick_best_candidate(
-        track,
-        raw_results or [],
-        allowed_types={"song"},
-        used_fallback=False,
-    )
-    if matched is None:
-        return {
-            "status": "unmatched",
-            "artist": clean_artist,
-            "title": clean_title,
-            "video_id": None,
+    matched_info: dict[str, Any] | None = None
+    track_entry: dict[str, Any]
+
+    if not clean_vid:
+        if not clean_artist or not clean_title:
+            raise YTMusicSyncError("Provide either 'video_id' or both 'artist' and 'title'.")
+
+        track = Track(artist=clean_artist, title=clean_title, list_tier="A")
+        matched = match_track(search_client, track)
+        if matched is None:
+            return {
+                "status": "unmatched",
+                "action": "none",
+                "playlist_name": SAVED_SONGS_PLAYLIST_NAME,
+                "artist": clean_artist,
+                "title": clean_title,
+                "video_id": None,
+                "quota_units_spent": 0,
+                "quota_exceeded": False,
+                "message": (
+                    f"Could not confidently match '{clean_artist} - {clean_title}' on "
+                    "YouTube Music; nothing was written."
+                ),
+            }
+        clean_vid = matched.video_id
+        matched_info = {
+            "ytm_title": matched.ytm_title,
+            "ytm_artists": list(matched.ytm_artists),
+            "result_type": matched.result_type,
+        }
+        track_entry = {
+            "video_id": clean_vid,
+            "title": matched.ytm_title,
+            "artists": list(matched.ytm_artists),
+        }
+    else:
+        track_entry = {
+            "video_id": clean_vid,
+            "title": clean_title or None,
+            "artists": [clean_artist] if clean_artist else None,
         }
 
-    chosen_raw = next(
-        (
-            item
-            for item in (raw_results or [])
-            if isinstance(item, dict) and item.get("videoId") == matched.video_id
+    write_res = _write_tracks_to_named_playlist(
+        api_client,
+        playlist_name=SAVED_SONGS_PLAYLIST_NAME,
+        playlist_description=SAVED_SONGS_PLAYLIST_DESCRIPTION,
+        track_entries=[track_entry],
+        remove=remove,
+    )
+
+    label = (
+        f"'{matched_info['ytm_title']}' by {', '.join(matched_info['ytm_artists'])}"
+        if matched_info and matched_info.get("ytm_artists")
+        else f"'{clean_title}' by {clean_artist}"
+        if clean_artist and clean_title
+        else f"video '{clean_vid}'"
+    )
+    status = write_res["status"]
+    quota = write_res["quota_units_spent"]
+    pid = write_res["playlist_id"]
+    created_note = ", created" if write_res["playlist_created"] else ""
+
+    if remove:
+        if status == "removed_from_playlist":
+            message = (
+                f"Removed {label} ({clean_vid}) from private playlist "
+                f"'{SAVED_SONGS_PLAYLIST_NAME}' (id: {pid}). "
+                f"Spent {quota} YouTube Data API quota unit(s)."
+            )
+        elif status == "not_in_playlist":
+            if pid is None:
+                message = (
+                    f"Private playlist '{SAVED_SONGS_PLAYLIST_NAME}' does not exist; "
+                    f"nothing to remove. Spent {quota} quota unit(s)."
+                )
+            else:
+                message = (
+                    f"{label} ({clean_vid}) was not present in private playlist "
+                    f"'{SAVED_SONGS_PLAYLIST_NAME}' (id: {pid}); nothing removed. "
+                    f"Spent {quota} quota unit(s)."
+                )
+        elif write_res["quota_exceeded"]:
+            message = (
+                f"YouTube Data API daily quota exceeded while removing {label} ({clean_vid}) "
+                f"from private playlist '{SAVED_SONGS_PLAYLIST_NAME}'. Track was not removed. "
+                f"Spent {quota} quota unit(s)."
+            )
+        else:
+            message = (
+                f"Failed to remove {label} ({clean_vid}) from private playlist "
+                f"'{SAVED_SONGS_PLAYLIST_NAME}'. Spent {quota} quota unit(s)."
+            )
+    else:
+        if status == "added_to_playlist":
+            message = (
+                f"Added {label} ({clean_vid}) to private playlist "
+                f"'{SAVED_SONGS_PLAYLIST_NAME}' (id: {pid}{created_note}). "
+                f"Spent {quota} YouTube Data API quota unit(s). "
+                "Note: YouTube Data API v3 does not expose a native YouTube Music "
+                f"library-song save, so saved songs are stored in the '{SAVED_SONGS_PLAYLIST_NAME}' "
+                "playlist instead (Liked Songs is unchanged)."
+            )
+        elif status == "already_in_playlist":
+            message = (
+                f"{label} ({clean_vid}) is already in private playlist "
+                f"'{SAVED_SONGS_PLAYLIST_NAME}' (id: {pid}); nothing added. "
+                f"Spent {quota} quota unit(s)."
+            )
+        elif write_res["quota_exceeded"]:
+            message = (
+                f"YouTube Data API daily quota exceeded while adding {label} ({clean_vid}) "
+                f"to private playlist '{SAVED_SONGS_PLAYLIST_NAME}'. Track was not added. "
+                f"Spent {quota} quota unit(s)."
+            )
+        else:
+            message = (
+                f"Failed to add {label} ({clean_vid}) to private playlist "
+                f"'{SAVED_SONGS_PLAYLIST_NAME}'. Spent {quota} quota unit(s)."
+            )
+
+    payload: dict[str, Any] = {
+        "status": status,
+        "action": (
+            "track_removed_from_saved_songs_playlist"
+            if remove
+            else "track_added_to_saved_songs_playlist"
         ),
-        None,
-    )
-    in_library = bool(chosen_raw.get("inLibrary")) if isinstance(chosen_raw, dict) else False
-    tokens = chosen_raw.get("feedbackTokens") if isinstance(chosen_raw, dict) else None
-
-    if not remove and in_library:
-        return {
-            "status": "already_in_library",
-            "artist": clean_artist,
-            "title": clean_title,
-            "video_id": matched.video_id,
-            "ytm_title": matched.ytm_title,
-            "ytm_artists": list(matched.ytm_artists),
-        }
-    if remove and not in_library:
-        return {
-            "status": "not_in_library",
-            "artist": clean_artist,
-            "title": clean_title,
-            "video_id": matched.video_id,
-            "ytm_title": matched.ytm_title,
-            "ytm_artists": list(matched.ytm_artists),
-        }
-
-    token_key = "remove" if remove else "add"
-    token = tokens.get(token_key) if isinstance(tokens, dict) else None
-    if not isinstance(token, str) or not token.strip():
-        raise YTMusicSyncError(
-            f"YouTube Music did not return a '{token_key}' library feedback token for "
-            f"'{matched.ytm_title}' ({matched.video_id})."
-        )
-
-    call_ytmusic(
-        f"{'removing' if remove else 'saving'} track '{matched.ytm_title}' in library",
-        ytm_auth_client.edit_song_library_status,
-        [token.strip()],
-    )
-    return {
-        "status": "removed" if remove else "saved",
-        "artist": clean_artist,
-        "title": clean_title,
-        "video_id": matched.video_id,
-        "ytm_title": matched.ytm_title,
-        "ytm_artists": list(matched.ytm_artists),
+        "playlist_name": SAVED_SONGS_PLAYLIST_NAME,
+        "playlist_id": pid,
+        "playlist_created": write_res["playlist_created"],
+        "playlist_privacy": write_res["playlist_privacy"],
+        "artist": clean_artist or None,
+        "title": clean_title or None,
+        "video_id": clean_vid,
+        "counts": write_res["counts"],
+        "tracks": write_res["tracks"],
+        "quota_units_spent": quota,
+        "quota_breakdown": write_res["quota_breakdown"],
+        "quota_exceeded": write_res["quota_exceeded"],
+        "message": message,
     }
+    if matched_info:
+        payload.update(matched_info)
+    if write_res["quota_error"]:
+        payload["quota_error"] = write_res["quota_error"]
+    return payload
 
 
 def resolve_album(search_client: SearchClient, artist: str, album: str) -> dict[str, Any]:
@@ -635,40 +1292,178 @@ def resolve_album(search_client: SearchClient, artist: str, album: str) -> dict[
 
 def save_album(
     search_client: SearchClient,
-    ytm_auth_client: Any,
+    api_client: Any,
     *,
     artist: str,
     album: str,
     remove: bool = False,
 ) -> dict[str, Any]:
-    """Save or remove an album from the YouTube Music library via `rate_playlist`."""
+    """Append (or remove) an album's tracks in order in private playlist 'Saved Albums' via Data API v3.
+
+    YouTube Data API v3 does not expose a native YouTube Music library-album save
+    (`rate_playlist` fails under OAuth with HTTP 400). This tool resolves the
+    album strictly via unauthenticated search + `get_album`, then appends its
+    tracks in album order to the private 'Saved Albums' playlist with dedupe,
+    per-track outcomes, quota reporting, and explicit partial-save reporting on
+    quota exhaustion.
+    """
     resolved = resolve_album(search_client, artist, album)
     if resolved["status"] != "matched":
-        return resolved
+        return {
+            **resolved,
+            "playlist_name": SAVED_ALBUMS_PLAYLIST_NAME,
+            "quota_units_spent": 0,
+            "quota_exceeded": False,
+        }
 
-    playlist_id = resolved.get("audio_playlist_id")
-    if not isinstance(playlist_id, str) or not playlist_id.strip():
+    details = resolved.get("details") if isinstance(resolved.get("details"), dict) else {}
+    raw_tracks = details.get("tracks") or []
+    track_entries: list[dict[str, Any]] = [
+        {
+            "track_number": t.get("trackNumber") or idx + 1,
+            "title": t.get("title") if isinstance(t.get("title"), str) else "",
+            "video_id": t.get("videoId") if isinstance(t.get("videoId"), str) else None,
+            "artists": _extract_result_artists(t),
+        }
+        for idx, t in enumerate(raw_tracks)
+        if isinstance(t, dict)
+    ]
+    if not track_entries:
         raise YTMusicSyncError(
-            f"Album '{resolved['ytm_title']}' ({resolved['browse_id']}) did not expose an audioPlaylistId."
+            f"Album '{resolved['ytm_title']}' ({resolved['browse_id']}) returned no tracks from YouTube Music."
         )
 
-    rating = LikeStatus.INDIFFERENT if remove else LikeStatus.LIKE
-    call_ytmusic(
-        f"{'removing' if remove else 'saving'} album '{resolved['ytm_title']}'",
-        ytm_auth_client.rate_playlist,
-        playlist_id.strip(),
-        rating,
+    write_res = _write_tracks_to_named_playlist(
+        api_client,
+        playlist_name=SAVED_ALBUMS_PLAYLIST_NAME,
+        playlist_description=SAVED_ALBUMS_PLAYLIST_DESCRIPTION,
+        track_entries=track_entries,
+        remove=remove,
     )
-    return {
-        "status": "removed" if remove else "saved",
+
+    ytm_title = resolved["ytm_title"]
+    ytm_artists = resolved["ytm_artists"]
+    artist_label = ", ".join(ytm_artists) if ytm_artists else artist.strip()
+    status = write_res["status"]
+    counts = write_res["counts"]
+    quota = write_res["quota_units_spent"]
+    pid = write_res["playlist_id"]
+    created_note = ", created" if write_res["playlist_created"] else ""
+    total_tracks = len(track_entries)
+
+    if remove:
+        removed_titles = [
+            t.get("title") or t.get("video_id") or f"track #{t.get('track_number')}"
+            for t in write_res["tracks"]
+            if t.get("status") == "removed"
+        ]
+        if status == "removed_from_playlist":
+            message = (
+                f"Removed {counts['removed']} of {total_tracks} track(s) "
+                f"({counts['not_in_playlist']} not present) from '{ytm_title}' by {artist_label} "
+                f"out of private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}). "
+                f"Spent {quota} YouTube Data API quota unit(s)."
+            )
+        elif status == "not_in_playlist":
+            if pid is None:
+                message = (
+                    f"Private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' does not exist; "
+                    f"no tracks from '{ytm_title}' were removed. Spent {quota} quota unit(s)."
+                )
+            else:
+                message = (
+                    f"None of the {total_tracks} track(s) from '{ytm_title}' by {artist_label} "
+                    f"were in private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}); "
+                    f"nothing removed. Spent {quota} quota unit(s)."
+                )
+        elif write_res["quota_exceeded"]:
+            removed_clause = (
+                f" ({', '.join(removed_titles)})" if removed_titles else ""
+            )
+            message = (
+                f"Stopped early: YouTube Data API daily quota exceeded while removing "
+                f"'{ytm_title}' by {artist_label} from private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}'. "
+                f"Removed {counts['removed']} of {total_tracks} track(s){removed_clause}, "
+                f"{counts['not_in_playlist']} not present, {counts['error']} failed/not attempted. "
+                f"Spent {quota} quota unit(s)."
+            )
+        else:
+            message = (
+                f"Removed {counts['removed']} track(s), {counts['not_in_playlist']} not present, "
+                f"{counts['error']} error(s) for '{ytm_title}' by {artist_label} in private "
+                f"playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}). Spent {quota} quota unit(s)."
+            )
+    else:
+        landed_titles = [
+            t.get("title") or t.get("video_id") or f"track #{t.get('track_number')}"
+            for t in write_res["tracks"]
+            if t.get("status") == "added"
+        ]
+        if status == "added_to_playlist":
+            message = (
+                f"Added {counts['added']} track(s) ({counts['already_present']} already present) "
+                f"from '{ytm_title}' by {artist_label} to private playlist "
+                f"'{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}{created_note}). "
+                f"Spent {quota} YouTube Data API quota unit(s). "
+                "Note: YouTube Data API v3 does not expose a native YouTube Music "
+                f"library-album save, so album tracks are stored in the '{SAVED_ALBUMS_PLAYLIST_NAME}' "
+                "playlist instead."
+            )
+        elif status == "already_in_playlist":
+            message = (
+                f"All {counts['already_present']} track(s) from '{ytm_title}' by {artist_label} "
+                f"are already in private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}); "
+                f"nothing added. Spent {quota} quota unit(s)."
+            )
+        elif write_res["quota_exceeded"]:
+            landed_clause = (
+                f" ({', '.join(landed_titles)})" if landed_titles else ""
+            )
+            message = (
+                f"Stopped early: YouTube Data API daily quota exceeded while adding "
+                f"'{ytm_title}' by {artist_label} to private playlist '{SAVED_ALBUMS_PLAYLIST_NAME}'. "
+                f"{counts['added']} of {total_tracks} track(s) landed in this call{landed_clause}, "
+                f"{counts['already_present']} already present, {counts['error']} failed/not attempted. "
+                f"Spent {quota} YouTube Data API quota unit(s). Re-run after quota resets; "
+                "already-added tracks will be skipped."
+            )
+        else:
+            message = (
+                f"Added {counts['added']} track(s), {counts['already_present']} already present, "
+                f"{counts['error']} error(s) from '{ytm_title}' by {artist_label} to private "
+                f"playlist '{SAVED_ALBUMS_PLAYLIST_NAME}' (id: {pid}). "
+                f"Spent {quota} YouTube Data API quota unit(s)."
+            )
+
+    payload: dict[str, Any] = {
+        "status": status,
+        "action": (
+            "tracks_removed_from_saved_albums_playlist"
+            if remove
+            else "tracks_added_to_saved_albums_playlist"
+        ),
+        "playlist_name": SAVED_ALBUMS_PLAYLIST_NAME,
+        "playlist_id": pid,
+        "playlist_created": write_res["playlist_created"],
+        "playlist_privacy": write_res["playlist_privacy"],
         "artist": artist.strip(),
         "album": album.strip(),
-        "ytm_title": resolved["ytm_title"],
-        "ytm_artists": resolved["ytm_artists"],
+        "ytm_title": ytm_title,
+        "ytm_artists": ytm_artists,
         "year": resolved.get("year"),
         "browse_id": resolved["browse_id"],
-        "audio_playlist_id": playlist_id.strip(),
+        "audio_playlist_id": resolved.get("audio_playlist_id"),
+        "total_tracks": total_tracks,
+        "counts": counts,
+        "tracks": write_res["tracks"],
+        "quota_units_spent": quota,
+        "quota_breakdown": write_res["quota_breakdown"],
+        "quota_exceeded": write_res["quota_exceeded"],
+        "message": message,
     }
+    if write_res["quota_error"]:
+        payload["quota_error"] = write_res["quota_error"]
+    return payload
 
 
 def edit_playlist_metadata(

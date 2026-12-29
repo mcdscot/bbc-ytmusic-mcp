@@ -565,7 +565,7 @@ def rate_song(
 
 @mcp.tool(
     annotations=ToolAnnotations(
-        title="Save Song to YouTube Music Library",
+        title="Save Song to 'Saved Songs' Playlist (Data API)",
         read_only_hint=False,
         destructive_hint=False,
         idempotent_hint=True,
@@ -573,25 +573,38 @@ def rate_song(
     )
 )
 def save_song_to_library(
-    artist: str,
-    title: str,
+    artist: str | None = None,
+    title: str | None = None,
+    video_id: str | None = None,
     remove: bool = False,
 ) -> dict[str, Any]:
-    """Add (or remove with `remove=True`) an individual song in your YouTube Music library.
+    """Add (or remove with `remove=True`) a song in the private 'Saved Songs' playlist via YouTube Data API v3.
 
-    Resolves artist+title strictly and handles YouTube Music library feedback
-    tokens internally. Uses YouTube Music's unofficial library-status endpoint.
+    Provide either `video_id` directly or both `artist` and `title` (matched
+    strictly via unauthenticated YouTube Music search — never guesses). Because
+    YouTube Data API v3 has no native library-song save (and `videos.rate` would
+    pollute Liked Songs), this appends to a private 'Saved Songs' playlist
+    (created if missing, deduped, idempotent) and reports quota units spent
+    (50 units per playlist/item write).
     """
     try:
-        ytm_client = create_ytmusic_client(oauth_path=resolve_oauth_path())
-        return _save_song_to_library(ytm_client, artist=artist, title=title, remove=remove)
+        search_client = create_search_client()
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
+        return _save_song_to_library(
+            search_client,
+            api_client,
+            artist=artist,
+            title=title,
+            video_id=video_id,
+            remove=remove,
+        )
     except (SixMusicError, requests.RequestException) as exc:
         _raise_tool_error(exc)
 
 
 @mcp.tool(
     annotations=ToolAnnotations(
-        title="Save Album to YouTube Music Library",
+        title="Save Album Tracks to 'Saved Albums' Playlist (Data API)",
         read_only_hint=False,
         destructive_hint=False,
         idempotent_hint=True,
@@ -603,17 +616,21 @@ def save_album(
     album: str,
     remove: bool = False,
 ) -> dict[str, Any]:
-    """Save (or remove with `remove=True`) an album in your YouTube Music library.
+    """Add (or remove with `remove=True`) an album's tracks in album order in the private 'Saved Albums' playlist.
 
-    Resolves artist+album strictly and saves the album's audio playlist ID.
-    Reports unmatched or ambiguous albums instead of guessing.
+    Resolves artist+album strictly via unauthenticated YouTube Music search and
+    `get_album` (reports unmatched or ambiguous albums instead of guessing),
+    then appends tracks via YouTube Data API v3 to a private 'Saved Albums'
+    playlist (created if missing, deduped, idempotent). Reports per-track
+    outcomes, quota units spent (50 units per track insert), and stops cleanly
+    with exact landed tracks if daily quota runs out mid-album.
     """
     try:
         search_client = create_search_client()
-        ytm_client = create_ytmusic_client(oauth_path=resolve_oauth_path())
+        api_client = create_playlist_client(oauth_path=resolve_oauth_path())
         return _save_album(
             search_client,
-            ytm_client,
+            api_client,
             artist=artist,
             album=album,
             remove=remove,

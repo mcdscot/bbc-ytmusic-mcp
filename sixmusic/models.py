@@ -28,6 +28,10 @@ class YTMusicSyncError(SixMusicError):
     """Raised when a YouTube Music API call fails during playlist sync."""
 
 
+class YTMusicQuotaError(YTMusicSyncError):
+    """Raised when the YouTube Data API daily quota is exceeded."""
+
+
 @dataclass(frozen=True)
 class Track:
     """A single track entry from a BBC playlist page."""

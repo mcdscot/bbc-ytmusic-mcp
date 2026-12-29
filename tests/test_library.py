@@ -8,10 +8,11 @@ from typing import Any
 from unittest.mock import patch
 
 from mcp.server.mcpserver.exceptions import ToolError
-from ytmusicapi.models.content.enums import LikeStatus
 
 import mcp_server
 from sixmusic.library import (
+    SAVED_ALBUMS_PLAYLIST_NAME,
+    SAVED_SONGS_PLAYLIST_NAME,
     add_to_playlist,
     delete_playlist_safe,
     edit_playlist_metadata,
@@ -26,6 +27,7 @@ from sixmusic.library import (
     search_ytmusic,
     unsubscribe_artists,
 )
+from sixmusic.models import YTMusicQuotaError, YTMusicSyncError
 from sixmusic.ytmusic_client import YouTubeDataPlaylistClient
 
 
@@ -98,6 +100,8 @@ class FakeDataAPIClient:
         subscriptions: list[dict[str, Any]] | None = None,
         playlists: dict[str, dict[str, Any]] | None = None,
         liked_songs: list[dict[str, Any]] | None = None,
+        quota_limit_after_writes: int | None = None,
+        fail_video_ids: set[str] | None = None,
     ) -> None:
         self.subscriptions = list(subscriptions or [])
         self.playlists = dict(playlists or {})
@@ -106,12 +110,31 @@ class FakeDataAPIClient:
         self.unsubscribed_calls: list[str] = []
         self.rated_videos: list[tuple[str, str]] = []
         self.deleted_playlists: list[str] = []
+        self.created_playlists: list[dict[str, Any]] = []
+        self.add_calls: list[tuple[str, list[str]]] = []
+        self.quota_limit_after_writes = quota_limit_after_writes
+        self.fail_video_ids = set(fail_video_ids or ())
+        self._write_ops = 0
+        self.quota_units_used = 0
         self._next_sub_id = 100
         self._next_set_id = 100
+        self._next_playlist_id = 1
+
+    def _consume_write_quota(self, operation: str) -> None:
+        if (
+            self.quota_limit_after_writes is not None
+            and self._write_ops >= self.quota_limit_after_writes
+        ):
+            raise YTMusicQuotaError(
+                f"YouTube Data API daily quota exceeded during {operation}: quotaExceeded."
+            )
+        self._write_ops += 1
+        self.quota_units_used += 50
 
     def get_library_subscriptions(
         self, limit: int | None = 50, order: str | None = None
     ) -> list[dict[str, Any]]:
+        self.quota_units_used += 1
         subs = list(self.subscriptions)
         if order in {"alphabetical", "a_to_z"}:
             subs.sort(key=lambda s: str(s.get("artist", "")).lower())
@@ -120,6 +143,7 @@ class FakeDataAPIClient:
         return subs if limit is None else subs[:limit]
 
     def subscribe_artist(self, channel_id: str) -> dict[str, Any]:
+        self._consume_write_quota(f"subscribing to '{channel_id}'")
         self.subscribed_calls.append(channel_id)
         for sub in self.subscriptions:
             if sub.get("channelId") == channel_id:
@@ -132,18 +156,22 @@ class FakeDataAPIClient:
         return {"subscriptionId": sub_id, "channelId": channel_id, "alreadySubscribed": False}
 
     def unsubscribe_subscription(self, subscription_id: str) -> str:
+        self._consume_write_quota(f"unsubscribing '{subscription_id}'")
         self.unsubscribed_calls.append(subscription_id)
         self.subscriptions = [s for s in self.subscriptions if s.get("subscriptionId") != subscription_id]
         return "STATUS_SUCCEEDED"
 
     def rate_video(self, video_id: str, rating: str) -> str:
+        self._consume_write_quota(f"rating '{video_id}'")
         self.rated_videos.append((video_id, rating))
         return "STATUS_SUCCEEDED"
 
     def get_liked_songs(self, limit: int | None = 50) -> list[dict[str, Any]]:
+        self.quota_units_used += 1
         return self.liked_songs if limit is None else self.liked_songs[:limit]
 
     def get_library_playlists(self, limit: int | None = 25) -> list[dict[str, Any]]:
+        self.quota_units_used += 1
         items = [
             {
                 "playlistId": pid,
@@ -157,7 +185,38 @@ class FakeDataAPIClient:
         ]
         return items if limit is None else items[:limit]
 
+    def create_playlist(
+        self,
+        title: str,
+        description: str,
+        privacy_status: str = "PRIVATE",
+        video_ids: list[str] | None = None,
+        source_playlist: str | None = None,
+    ) -> str:
+        self._consume_write_quota(f"creating playlist '{title}'")
+        pid = f"PL_CREATED_{self._next_playlist_id}"
+        self._next_playlist_id += 1
+        self.playlists[pid] = {
+            "title": title,
+            "description": description,
+            "privacy": privacy_status.upper(),
+            "owned": True,
+            "tracks": [],
+        }
+        self.created_playlists.append(
+            {
+                "playlist_id": pid,
+                "title": title,
+                "description": description,
+                "privacy_status": privacy_status.upper(),
+            }
+        )
+        if video_ids:
+            self.add_playlist_items(pid, video_ids, duplicates=False)
+        return pid
+
     def get_playlist(self, playlistId: str, limit: int | None = 100) -> dict[str, Any]:
+        self.quota_units_used += 1
         p = self.playlists[playlistId]
         tracks = list(p.get("tracks", []))
         return {"id": playlistId, "title": p["title"], "tracks": tracks if limit is None else tracks[:limit]}
@@ -170,6 +229,8 @@ class FakeDataAPIClient:
         description: str | None = None,
         privacy_status: str | None = None,
     ) -> dict[str, Any]:
+        self.quota_units_used += 1
+        self._consume_write_quota(f"editing playlist '{playlistId}'")
         p = self.playlists[playlistId]
         if title is not None:
             p["title"] = title
@@ -191,20 +252,33 @@ class FakeDataAPIClient:
         duplicates: bool = False,
     ) -> dict[str, Any]:
         p = self.playlists[playlistId]
-        for vid in videoIds or []:
+        ids = list(videoIds or [])
+        self.add_calls.append((playlistId, ids))
+        edit_results: list[dict[str, Any]] = []
+        for vid in ids:
+            self._consume_write_quota(f"adding '{vid}' to '{playlistId}'")
+            if vid in self.fail_video_ids:
+                raise YTMusicSyncError(f"Video '{vid}' is unavailable (HTTP 404).")
             self._next_set_id += 1
+            set_id = f"SET_{self._next_set_id}"
             p.setdefault("tracks", []).append(
-                {"videoId": vid, "setVideoId": f"SET_{self._next_set_id}", "title": vid}
+                {"videoId": vid, "setVideoId": set_id, "title": vid}
             )
-        return {"status": "STATUS_SUCCEEDED"}
+            edit_results.append(
+                {"videoId": vid, "setVideoId": set_id, "alreadyPresent": False}
+            )
+        return {"status": "STATUS_SUCCEEDED", "playlistEditResults": edit_results}
 
     def remove_playlist_items(self, playlistId: str, videos: list[dict[str, Any]]) -> str:
         p = self.playlists[playlistId]
-        remove_set_ids = {v["setVideoId"] for v in videos}
-        p["tracks"] = [t for t in p.get("tracks", []) if t.get("setVideoId") not in remove_set_ids]
+        for video in videos:
+            self._consume_write_quota(f"removing track from '{playlistId}'")
+            set_id = video["setVideoId"]
+            p["tracks"] = [t for t in p.get("tracks", []) if t.get("setVideoId") != set_id]
         return "STATUS_SUCCEEDED"
 
     def delete_playlist(self, playlistId: str) -> str:
+        self._consume_write_quota(f"deleting playlist '{playlistId}'")
         self.deleted_playlists.append(playlistId)
         self.playlists.pop(playlistId, None)
         return "STATUS_SUCCEEDED"
@@ -341,17 +415,20 @@ class TestTier2AndTier3LibraryTools(unittest.TestCase):
         rated = rate_song(search_client, api_client, artist="Factory Floor", title="Continuation", rating="LIKE")
         self.assertEqual(rated["status"], "rated")
         self.assertEqual(rated["video_id"], "vid_ff1")
+        self.assertEqual(rated["quota_units_spent"], 50)
         self.assertEqual(api_client.rated_videos, [("vid_ff1", "LIKE")])
 
         unmatched = rate_song(search_client, api_client, artist="Nobody", title="Nothing", rating="LIKE")
         self.assertEqual(unmatched["status"], "unmatched")
+        self.assertEqual(unmatched["quota_units_spent"], 0)
 
         direct = rate_song(search_client, api_client, video_id="vid_direct", rating="INDIFFERENT")
         self.assertEqual(direct["status"], "rated")
+        self.assertEqual(direct["quota_units_spent"], 50)
         self.assertEqual(api_client.rated_videos[-1], ("vid_direct", "INDIFFERENT"))
 
-    def test_save_song_to_library_uses_feedback_tokens_and_checks_existing(self) -> None:
-        auth_client = FakeAuthYTMusicClient(
+    def test_save_song_to_library_writes_to_saved_songs_playlist_without_liking(self) -> None:
+        search_client = FakeSearchClient(
             search_responses={
                 ("Erika de Casier Whispers", "songs"): [
                     {
@@ -359,27 +436,76 @@ class TestTier2AndTier3LibraryTools(unittest.TestCase):
                         "videoId": "vid_whispers",
                         "title": "Whispers",
                         "artists": [{"name": "Erika de Casier"}],
-                        "inLibrary": False,
-                        "feedbackTokens": {"add": "TOK_ADD_1", "remove": "TOK_REM_1"},
                     }
                 ]
             }
         )
-        saved = save_song_to_library(auth_client, artist="Erika de Casier", title="Whispers")
-        self.assertEqual(saved["status"], "saved")
-        self.assertEqual(auth_client.library_edits, [["TOK_ADD_1"]])
+        api_client = FakeDataAPIClient()
 
-        # When already in library, adding is a no-op
-        auth_client.search_responses[("Erika de Casier Whispers", "songs")][0]["inLibrary"] = True
-        already = save_song_to_library(auth_client, artist="Erika de Casier", title="Whispers")
-        self.assertEqual(already["status"], "already_in_library")
-        self.assertEqual(len(auth_client.library_edits), 1)
+        # First save creates private "Saved Songs" playlist (1 list + 50 create + 50 insert = 101 units)
+        saved = save_song_to_library(
+            search_client, api_client, artist="Erika de Casier", title="Whispers"
+        )
+        self.assertEqual(saved["status"], "added_to_playlist")
+        self.assertEqual(saved["playlist_name"], SAVED_SONGS_PLAYLIST_NAME)
+        self.assertTrue(saved["playlist_created"])
+        self.assertEqual(saved["playlist_privacy"], "PRIVATE")
+        self.assertEqual(saved["video_id"], "vid_whispers")
+        self.assertEqual(saved["counts"], {"added": 1, "already_present": 0, "error": 0})
+        self.assertEqual(saved["tracks"][0]["status"], "added")
+        self.assertEqual(saved["quota_units_spent"], 101)
+        self.assertIn("Saved Songs", saved["message"])
+        self.assertNotIn("saved to library", saved["message"].lower())
+        self.assertEqual(api_client.rated_videos, [])  # Never touches videos.rate / Liked Songs
+        json.dumps(saved)
 
-        removed = save_song_to_library(auth_client, artist="Erika de Casier", title="Whispers", remove=True)
-        self.assertEqual(removed["status"], "removed")
-        self.assertEqual(auth_client.library_edits[-1], ["TOK_REM_1"])
+        # Re-running is idempotent: skips duplicate, spends only 2 read units (1 list + 1 playlistItems.list)
+        already = save_song_to_library(
+            search_client, api_client, artist="Erika de Casier", title="Whispers"
+        )
+        self.assertEqual(already["status"], "already_in_playlist")
+        self.assertFalse(already["playlist_created"])
+        self.assertEqual(already["counts"], {"added": 0, "already_present": 1, "error": 0})
+        self.assertEqual(already["quota_units_spent"], 2)
 
-    def test_save_album_resolves_strictly_and_rates_audio_playlist(self) -> None:
+        # Supports direct video_id without searching
+        by_vid = save_song_to_library(search_client, api_client, video_id="vid_direct_99")
+        self.assertEqual(by_vid["status"], "added_to_playlist")
+        self.assertEqual(by_vid["video_id"], "vid_direct_99")
+        self.assertEqual(by_vid["quota_units_spent"], 52)  # 1 list + 1 get + 50 insert
+        self.assertEqual(api_client.rated_videos, [])
+
+        # Unmatched artist+title spends 0 Data API quota
+        unmatched = save_song_to_library(
+            search_client, api_client, artist="Nobody", title="Nonexistent"
+        )
+        self.assertEqual(unmatched["status"], "unmatched")
+        self.assertEqual(unmatched["quota_units_spent"], 0)
+
+        # remove=True deletes from "Saved Songs" playlist
+        removed = save_song_to_library(
+            search_client, api_client, artist="Erika de Casier", title="Whispers", remove=True
+        )
+        self.assertEqual(removed["status"], "removed_from_playlist")
+        self.assertEqual(removed["counts"], {"removed": 1, "not_in_playlist": 0, "error": 0})
+        self.assertEqual(removed["quota_units_spent"], 52)
+
+        # Removing again reports not_in_playlist without spending write quota
+        removed_again = save_song_to_library(
+            search_client, api_client, artist="Erika de Casier", title="Whispers", remove=True
+        )
+        self.assertEqual(removed_again["status"], "not_in_playlist")
+        self.assertEqual(removed_again["quota_units_spent"], 2)
+
+        # Quota exhaustion on save_song_to_library reports quota_exceeded cleanly
+        exhausted_api = FakeDataAPIClient(quota_limit_after_writes=0)
+        exhausted = save_song_to_library(search_client, exhausted_api, video_id="vid_exhaust")
+        self.assertEqual(exhausted["status"], "quota_exceeded")
+        self.assertTrue(exhausted["quota_exceeded"])
+        self.assertEqual(exhausted["counts"], {"added": 0, "already_present": 0, "error": 1})
+        self.assertEqual(exhausted["quota_units_spent"], 1)  # only playlists.list succeeded
+
+    def test_save_album_appends_tracks_in_order_dedupes_and_reports_honestly(self) -> None:
         search_client = FakeSearchClient(
             search_responses={
                 ("Bicep Isles", "albums"): [
@@ -390,7 +516,22 @@ class TestTier2AndTier3LibraryTools(unittest.TestCase):
                         "browseId": "MPREb_ISLES",
                         "year": "2021",
                     }
-                ]
+                ],
+                ("Bicep Isles Deluxe", "albums"): [
+                    {
+                        "resultType": "album",
+                        "title": "Isles Delux",
+                        "artists": [{"name": "Bicep"}],
+                        "browseId": "MPREb_AMB_1",
+                    },
+                    {
+                        "resultType": "album",
+                        "title": "Isles Delux",
+                        "artists": [{"name": "Bicep"}],
+                        "browseId": "MPREb_AMB_2",
+                    },
+                ],
+                ("Nobody Missing Album", "albums"): [],
             },
             albums={
                 "MPREb_ISLES": {
@@ -398,16 +539,125 @@ class TestTier2AndTier3LibraryTools(unittest.TestCase):
                     "artists": [{"name": "Bicep"}],
                     "year": "2021",
                     "audioPlaylistId": "OLAK5uy_ISLES",
-                    "tracks": [{"videoId": "v1", "title": "Atlas"}],
+                    "tracks": [
+                        {"trackNumber": 1, "videoId": "v1", "title": "Atlas"},
+                        {"trackNumber": 2, "videoId": "v2", "title": "Apricots"},
+                        {"trackNumber": 3, "videoId": "v3", "title": "Saku"},
+                    ],
                 }
             },
         )
-        auth_client = FakeAuthYTMusicClient()
+        api_client = FakeDataAPIClient()
 
-        res = save_album(search_client, auth_client, artist="Bicep", album="Isles")
-        self.assertEqual(res["status"], "saved")
-        self.assertEqual(res["audio_playlist_id"], "OLAK5uy_ISLES")
-        self.assertEqual(auth_client.rated_playlists, [("OLAK5uy_ISLES", LikeStatus.LIKE)])
+        # First run creates private "Saved Albums" playlist and appends 3 tracks in order
+        res = save_album(search_client, api_client, artist="Bicep", album="Isles")
+        self.assertEqual(res["status"], "added_to_playlist")
+        self.assertEqual(res["playlist_name"], SAVED_ALBUMS_PLAYLIST_NAME)
+        self.assertTrue(res["playlist_created"])
+        self.assertEqual(res["playlist_privacy"], "PRIVATE")
+        self.assertEqual(res["total_tracks"], 3)
+        self.assertEqual(res["counts"], {"added": 3, "already_present": 0, "error": 0})
+        self.assertEqual([t["video_id"] for t in res["tracks"]], ["v1", "v2", "v3"])
+        self.assertEqual([t["status"] for t in res["tracks"]], ["added", "added", "added"])
+        self.assertEqual(res["quota_units_spent"], 201)  # 1 list + 50 create + 150 inserts
+        self.assertEqual(
+            res["quota_breakdown"],
+            {"playlists_list": 1, "playlists_insert": 50, "playlist_items_insert": 150},
+        )
+        self.assertFalse(res["quota_exceeded"])
+        self.assertIn("Saved Albums", res["message"])
+        self.assertNotIn("album saved to library", res["message"].lower())
+        pid = res["playlist_id"]
+        self.assertEqual(
+            [t["videoId"] for t in api_client.playlists[pid]["tracks"]],
+            ["v1", "v2", "v3"],
+        )
+        json.dumps(res)
+
+        # Re-running is idempotent: skips all 3 tracks and spends only 2 read units
+        rerun = save_album(search_client, api_client, artist="Bicep", album="Isles")
+        self.assertEqual(rerun["status"], "already_in_playlist")
+        self.assertFalse(rerun["playlist_created"])
+        self.assertEqual(rerun["counts"], {"added": 0, "already_present": 3, "error": 0})
+        self.assertEqual(rerun["quota_units_spent"], 2)
+
+        # Ambiguous and unmatched albums spend 0 quota and never guess
+        ambiguous = save_album(search_client, api_client, artist="Bicep", album="Isles Deluxe")
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.assertEqual(len(ambiguous["candidates"]), 2)
+        self.assertEqual(ambiguous["quota_units_spent"], 0)
+
+        unmatched = save_album(search_client, api_client, artist="Nobody", album="Missing Album")
+        self.assertEqual(unmatched["status"], "unmatched")
+        self.assertEqual(unmatched["quota_units_spent"], 0)
+
+        # remove=True removes tracks from "Saved Albums"
+        removed = save_album(search_client, api_client, artist="Bicep", album="Isles", remove=True)
+        self.assertEqual(removed["status"], "removed_from_playlist")
+        self.assertEqual(removed["counts"], {"removed": 3, "not_in_playlist": 0, "error": 0})
+        self.assertEqual(removed["quota_units_spent"], 152)
+        self.assertEqual(api_client.playlists[pid]["tracks"], [])
+
+    def test_save_album_stops_loudly_on_mid_album_quota_exhaustion_and_reports_unplayable_tracks(self) -> None:
+        search_client = FakeSearchClient(
+            search_responses={
+                ("Bicep Isles", "albums"): [
+                    {
+                        "resultType": "album",
+                        "title": "Isles",
+                        "artists": [{"name": "Bicep"}],
+                        "browseId": "MPREb_ISLES",
+                    }
+                ]
+            },
+            albums={
+                "MPREb_ISLES": {
+                    "title": "Isles",
+                    "artists": [{"name": "Bicep"}],
+                    "audioPlaylistId": "OLAK5uy_ISLES",
+                    "tracks": [
+                        {"trackNumber": 1, "videoId": "v1", "title": "Atlas"},
+                        {"trackNumber": 2, "videoId": None, "title": "Unavailable Interlude"},
+                        {"trackNumber": 3, "videoId": "v3", "title": "Apricots"},
+                        {"trackNumber": 4, "videoId": "v4", "title": "Saku"},
+                        {"trackNumber": 5, "videoId": "v5", "title": "Lido"},
+                    ],
+                }
+            },
+        )
+        # Playlist already exists with v1; quota allows only 1 write (v3), then runs out on v4
+        api_client = FakeDataAPIClient(
+            playlists={
+                "PL_SAVED_ALBUMS": {
+                    "title": SAVED_ALBUMS_PLAYLIST_NAME,
+                    "privacy": "PRIVATE",
+                    "owned": True,
+                    "tracks": [{"videoId": "v1", "setVideoId": "SET_1", "title": "Atlas"}],
+                }
+            },
+            quota_limit_after_writes=1,
+        )
+
+        res = save_album(search_client, api_client, artist="Bicep", album="Isles")
+        self.assertEqual(res["status"], "partial_quota_exceeded")
+        self.assertTrue(res["quota_exceeded"])
+        self.assertEqual(res["counts"], {"added": 1, "already_present": 1, "error": 3})
+        self.assertEqual(
+            [t["status"] for t in res["tracks"]],
+            ["already_present", "error", "added", "error", "error"],
+        )
+        # Stopped immediately on v4: v5 was never sent to add_playlist_items
+        self.assertEqual(
+            api_client.add_calls,
+            [("PL_SAVED_ALBUMS", ["v3"]), ("PL_SAVED_ALBUMS", ["v4"])],
+        )
+        self.assertIn("no playable videoId", res["tracks"][1]["error"])
+        self.assertIn("quota", res["tracks"][3]["error"].lower())
+        self.assertIn("Not attempted", res["tracks"][4]["error"])
+        self.assertEqual(res["quota_units_spent"], 52)  # 1 list + 1 get + 50 for v3 (v4 failed with quotaExceeded)
+        self.assertIn("Apricots", res["message"])
+        self.assertIn("Stopped early", res["message"])
+        json.dumps(res)
 
     def test_edit_playlist_add_remove_and_delete_confirmation_gate(self) -> None:
         search_client = FakeSearchClient(
@@ -644,6 +894,42 @@ class TestYouTubeDataAPIV3Methods(unittest.TestCase):
 
         self.assertEqual(client.rate_video("vid_1", "LIKE"), "STATUS_SUCCEEDED")
         self.assertEqual(session.calls[3]["params"], {"id": "vid_1", "rating": "like"})
+        # 50 (400 dup POST) + 1 (GET playlists) + 50 (PUT playlists) + 50 (POST videos/rate)
+        self.assertEqual(client.quota_units_used, 151)
+
+    def test_quota_exceeded_raises_quota_error_and_tracks_units(self) -> None:
+        session = _DummySession(
+            [
+                _DummyResponse(200, {"items": []}),
+                _DummyResponse(200, {"id": "PL_NEW"}),
+                _DummyResponse(
+                    403,
+                    {
+                        "error": {
+                            "message": "The request cannot be completed because you have exceeded your quota.",
+                            "errors": [
+                                {"reason": "quotaExceeded"},
+                                {"reason": "forbidden"},
+                            ],
+                        }
+                    },
+                ),
+            ]
+        )
+        client = YouTubeDataPlaylistClient(_DummyToken(), session=session)  # type: ignore[arg-type]
+
+        self.assertEqual(client.get_library_playlists(), [])
+        self.assertEqual(client.quota_units_used, 1)
+
+        pid = client.create_playlist("Saved Albums", "desc", privacy_status="PRIVATE")
+        self.assertEqual(pid, "PL_NEW")
+        self.assertEqual(client.quota_units_used, 51)
+
+        with self.assertRaises(YTMusicQuotaError) as ctx:
+            client.add_playlist_items("PL_NEW", ["vid_1"])
+        self.assertIsInstance(ctx.exception, YTMusicSyncError)
+        # Rejected quotaExceeded call does not increment quota_units_used
+        self.assertEqual(client.quota_units_used, 51)
 
 
 if __name__ == "__main__":

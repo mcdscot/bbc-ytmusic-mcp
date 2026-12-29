@@ -14,7 +14,12 @@ from ytmusicapi import OAuthCredentials, YTMusic
 from ytmusicapi.auth.oauth.token import RefreshingToken, Token
 from ytmusicapi.exceptions import YTMusicError, YTMusicServerError
 
-from sixmusic.models import YTMusicConfigError, YTMusicOAuthError, YTMusicSyncError
+from sixmusic.models import (
+    YTMusicConfigError,
+    YTMusicOAuthError,
+    YTMusicQuotaError,
+    YTMusicSyncError,
+)
 
 DEFAULT_OAUTH_PATH = "oauth.json"
 ENV_CLIENT_ID = "YTMUSIC_CLIENT_ID"
@@ -23,6 +28,8 @@ ENV_OAUTH_PATH = "YTMUSIC_OAUTH_PATH"
 ENV_OAUTH_JSON = "YTMUSIC_OAUTH_JSON"
 
 YOUTUBE_DATA_API_BASE = "https://www.googleapis.com/youtube/v3"
+QUOTA_COST_READ = 1
+QUOTA_COST_WRITE = 50
 
 T = TypeVar("T")
 
@@ -287,6 +294,7 @@ class YouTubeDataPlaylistClient:
         self._timeout = timeout
         self._sleep = sleep_fn
         self._max_retries = max_retries
+        self.quota_units_used: int = 0
 
     def _auth_header(self, operation: str) -> dict[str, str]:
         try:
@@ -309,6 +317,7 @@ class YouTubeDataPlaylistClient:
     ) -> dict[str, Any]:
         url = f"{YOUTUBE_DATA_API_BASE}/{path.lstrip('/')}"
         headers = self._auth_header(operation)
+        cost = QUOTA_COST_READ if method.upper() == "GET" else QUOTA_COST_WRITE
 
         try:
             response = self._session.request(
@@ -326,9 +335,12 @@ class YouTubeDataPlaylistClient:
 
         if response.status_code == 204 or not response.text.strip():
             if response.status_code >= 400:
+                if response.status_code != 401:
+                    self.quota_units_used += cost
                 raise YTMusicSyncError(
                     f"YouTube Data API returned HTTP {response.status_code} during {operation}."
                 )
+            self.quota_units_used += cost
             return {}
 
         try:
@@ -339,8 +351,15 @@ class YouTubeDataPlaylistClient:
             ) from exc
 
         if response.status_code >= 400:
-            self._raise_api_error(response.status_code, payload, operation)
+            try:
+                self._raise_api_error(response.status_code, payload, operation)
+            except (YTMusicQuotaError, YTMusicOAuthError):
+                raise
+            except BaseException:
+                self.quota_units_used += cost
+                raise
 
+        self.quota_units_used += cost
         return payload
 
     def _raise_api_error(
@@ -370,14 +389,14 @@ class YouTubeDataPlaylistClient:
                 f"YouTube Data API v3 is not enabled on your Google Cloud project ({message}). "
                 "Enable 'YouTube Data API v3' in Google Cloud Console and retry."
             )
+        if "quotaExceeded" in reasons or "dailyLimitExceeded" in reasons:
+            raise YTMusicQuotaError(
+                f"YouTube Data API daily quota exceeded during {operation}: {message}."
+            )
         if "insufficientPermissions" in reasons or "forbidden" in reasons:
             raise YTMusicOAuthError(
                 f"OAuth token lacks permission for {operation} (HTTP {status_code}): {message}. "
                 "Ensure the YouTube scope is granted and re-run `ytmusicapi oauth`."
-            )
-        if "quotaExceeded" in reasons:
-            raise YTMusicSyncError(
-                f"YouTube Data API daily quota exceeded during {operation}: {message}."
             )
         if status_code == 400 and "invalid argument" in message.lower():
             raise YTMusicOAuthError(

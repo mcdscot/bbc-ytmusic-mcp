@@ -89,13 +89,18 @@ Unmatched tracks (1):
 
 ### How Authentication Works (and Why It Avoids `HTTP 400 invalid argument`)
 
-YouTube's unofficial `music.youtube.com/youtubei/v1/` endpoints frequently reject `ytmusicapi` OAuth Bearer tokens server-side with `HTTP 400: Bad Request (invalid argument)` (tracked in [`sigma67/ytmusicapi` Discussion #682](https://github.com/sigma67/ytmusicapi/discussions/682)).
+YouTube's unofficial `music.youtube.com/youtubei/v1/` endpoints reject `ytmusicapi` OAuth Bearer tokens server-side with `HTTP 400: Bad Request (invalid argument)` on **both playlist writes and library writes** such as `rate_playlist` and `edit_song_library_status` (tracked in [`sigma67/ytmusicapi` Discussion #682](https://github.com/sigma67/ytmusicapi/discussions/682)).
 
-To keep OAuth working reliably without browser cookies:
-- **Track matching** uses an unauthenticated `YTMusic()` search client (`filter="songs"` first, with unfiltered fallback), which is unaffected by the `youtubei` OAuth block.
-- **Playlist creation and updates** use the official **YouTube Data API v3** (`https://www.googleapis.com/youtube/v3/playlists` and `playlistItems`) authenticated with your existing `oauth.json` token (auto-refreshed via `ytmusicapi`'s `RefreshingToken` and `OAuthCredentials`). Because YouTube Music shares the same YouTube playlist backend, private playlists created here appear natively in your YouTube Music library.
+To keep OAuth working reliably without browser cookies — and to ensure no write tool ever hits `ytmusicapi`'s authenticated write endpoints:
+- **All catalog search and strict resolution** (`match_track_on_ytmusic`, `search_ytmusic`, `get_artist`, `get_album`, and artist/album/track resolution before writes) use an unauthenticated `YTMusic()` client, which is unaffected by the `youtubei` OAuth block.
+- **All write operations (playlists AND library writes)** use the official **YouTube Data API v3** (`https://www.googleapis.com/youtube/v3/`) authenticated with your existing `oauth.json` token (auto-refreshed via `ytmusicapi`'s `RefreshingToken` and `OAuthCredentials`):
+  - **Playlist CRUD** (`sync_sixmusic_to_ytmusic`, `create_playlist`, `edit_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`) → `playlists` and `playlistItems`.
+  - **Artist subscriptions** (`save_artists`, `unsubscribe_artists`) → `subscriptions`.
+  - **Song ratings** (`rate_song`) → `videos/rate` (true equivalent; adds/removes Liked Songs).
+  - **Saving albums and songs** (`save_album`, `save_song_to_library`) → because YouTube Data API v3 does not expose native YouTube Music library-album or library-song endpoints (and `videos.rate` would pollute Liked Songs), `save_album` appends album tracks in album order to a private **`"Saved Albums"`** playlist and `save_song_to_library` appends tracks to a private **`"Saved Songs"`** playlist. Both create the playlist if missing, dedupe against existing items idempotently, report exact YouTube Data API v3 quota units spent (`50` units per `playlists.insert` / `playlistItems.insert` / `playlistItems.delete`, `1` unit per list page), stop immediately with an explicit landed-track report if daily quota runs out mid-album, and state plainly in tool results that tracks were written to those playlists rather than native library shelves.
+- **Library reads** use Data API v3 for `playlists`, `subscriptions`, and `liked_songs`, and `ytmusicapi` OAuth read-only calls only for YouTube Music-specific shelves (`get_library(kind="artists" | "albums" | "songs")`).
 
-If an OAuth token expires, is revoked, or YouTube Data API v3 is not enabled on your Google Cloud project, `main.py` exits cleanly with a clear error message rather than a stack trace.
+Do not reintroduce `ytmusicapi` authenticated write calls (`rate_playlist`, `edit_song_library_status`, etc.) under OAuth. If an OAuth token expires, is revoked, or YouTube Data API v3 is not enabled on your Google Cloud project, `main.py` and `mcp_server.py` fail cleanly with a clear error message rather than a stack trace.
 
 ## MCP Server Usage
 
@@ -118,9 +123,9 @@ If an OAuth token expires, is revoked, or YouTube Data API v3 is not enabled on 
 - `save_artists(artists, dry_run=False)` — Subscribe to one or more artists with strict name matching (case/diacritic/apostrophe-insensitive, leading `"The"` tolerance), upfront dedupe against existing subscriptions, per-artist outcomes (`subscribed`, `already_subscribed`, `would_subscribe`, `unmatched`, `ambiguous`, `error`), and rate-limit spacing.
 - `get_library_subscriptions(limit=50, order=None)` — List artists/channels currently subscribed in your library (read-only).
 - `search_ytmusic(query, filter=None, limit=10)` — Search YouTube Music across `songs`, `videos`, `albums`, `artists`, or `playlists` (read-only, no OAuth required).
-- `rate_song(rating="LIKE", artist=None, title=None, video_id=None)` — Like, dislike, or clear rating (`INDIFFERENT`) on a track (adds/removes from Liked Songs).
-- `save_song_to_library(artist, title, remove=False)` — Add or remove an individual song in your YouTube Music library via library feedback tokens.
-- `save_album(artist, album, remove=False)` — Save or remove an album in your YouTube Music library.
+- `rate_song(rating="LIKE", artist=None, title=None, video_id=None)` — Like, dislike, or clear rating (`INDIFFERENT`) on a track via YouTube Data API v3 `videos.rate` (adds/removes from Liked Songs; reports quota units spent).
+- `save_song_to_library(artist=None, title=None, video_id=None, remove=False)` — Add or remove a track in a private **`"Saved Songs"`** playlist via YouTube Data API v3 (strict match or direct `video_id`, create-if-missing, dedupe, quota reporting; does not touch Liked Songs).
+- `save_album(artist, album, remove=False)` — Resolve an album's tracklist strictly via unauthenticated search + `get_album`, then add or remove its tracks in album order in a private **`"Saved Albums"`** playlist via YouTube Data API v3 (create-if-missing, dedupe, per-track outcomes, quota reporting, and explicit partial reporting if quota runs out mid-album).
 - `get_library(kind, limit=50, order=None)` — Read library collections (`playlists`, `subscriptions`, `liked_songs`, `artists`, `albums`, `songs`) (read-only).
 - `get_artist(artist_name=None, channel_id=None)` — Get an artist's top songs, albums, singles, and related artists (read-only, no OAuth required).
 - `get_album(artist=None, album=None, browse_id=None)` — Get an album's metadata, `audio_playlist_id`, and full tracklist (read-only, no OAuth required).
